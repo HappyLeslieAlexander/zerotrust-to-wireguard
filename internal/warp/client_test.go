@@ -782,3 +782,145 @@ func TestAccountFallbackPreservesSecondaryError(t *testing.T) {
 		}
 	})
 }
+
+func TestRegisterWireGuardUnwrapsV4ResultEnvelope(t *testing.T) {
+	t.Run("enveloped result succeeds and extracts all fields", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success":  true,
+				"errors":   []any{},
+				"messages": []any{},
+				"result": RegistrationResponse{
+					ID:         "dev-v4-env-1",
+					Token:      "tok-v4-env-1",
+					Name:       "Shadowrocket",
+					TunnelType: "wireguard",
+					Account:    AccountInfo{ID: "acct-zt", AccountType: "team", Organization: "acme"},
+					Policy:     PolicyInfo{TunnelProtocol: "wireguard"},
+					Config: TunnelConfig{
+						ClientID: "Ki9p",
+						Interface: InterfaceInfo{
+							Addresses: InterfaceAddress{V4: "172.16.0.2", V6: "2606:4700:110::2"},
+						},
+						Peers: []PeerInfo{{
+							PublicKey: DefaultPeerPublicKey,
+							Endpoint:  EndpointInfo{Host: "engage.cloudflareclient.com:2408"},
+						}},
+					},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		cli := newTestClient(srv, profile.Default())
+		resp, err := cli.RegisterWireGuard(context.Background(), RegisterOptions{
+			TeamToken:  "jwt-123",
+			PublicKey:  "pub-123",
+			DeviceName: "Shadowrocket",
+		})
+		if err != nil {
+			t.Fatalf("RegisterWireGuard with v4 envelope: %v", err)
+		}
+		if resp.ID != "dev-v4-env-1" || resp.Name != "Shadowrocket" || resp.Config.ClientID != "Ki9p" {
+			t.Fatalf("unexpected unwrapped response: %+v", resp)
+		}
+	})
+
+	t.Run("enveloped success=false returns sanitized APIError", func(t *testing.T) {
+		const secret = "ENVELOPE_SECRET_DO_NOT_LEAK"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": false,
+				"errors":  []map[string]any{{"code": 2001, "message": "failed for " + secret}},
+			})
+		}))
+		defer srv.Close()
+
+		cli := newTestClient(srv, profile.Default())
+		_, err := cli.RegisterWireGuard(context.Background(), RegisterOptions{
+			TeamToken: secret,
+			PublicKey: "pub-123",
+		})
+		if err == nil || !strings.Contains(err.Error(), "2001") {
+			t.Fatalf("expected APIError with code 2001, got %v", err)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("error leaked secret from envelope: %v", err)
+		}
+	})
+
+	t.Run("DELETE HTTP 200 with success=false returns sanitized APIError", func(t *testing.T) {
+		const secret = "DELETE_ENVELOPE_SECRET_DO_NOT_LEAK"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": false,
+				"errors":  []map[string]any{{"code": 2001, "message": "cannot delete " + secret}},
+			})
+		}))
+		defer srv.Close()
+
+		cli := newTestClient(srv, profile.Default())
+		err := cli.DeleteDevice(context.Background(), "dev-del-fail", "acct-1", "tok-1")
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusOK {
+			t.Fatalf("expected APIError for DELETE HTTP 200 success=false, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "2001") {
+			t.Fatalf("expected error code 2001, got %v", err)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("DELETE APIError leaked secret: %v", err)
+		}
+	})
+
+	t.Run("DELETE HTTP 204 empty body and HTTP 200 success=true both succeed", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v0/reg/dev-204":
+				w.WriteHeader(http.StatusNoContent)
+			case "/v0/reg/dev-200":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"success":true,"result":null,"errors":[]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		cli := newTestClient(srv, profile.Default())
+		if err := cli.DeleteDevice(context.Background(), "dev-204", "acct-1", "tok-1"); err != nil {
+			t.Fatalf("DELETE 204 failed: %v", err)
+		}
+		if err := cli.DeleteDevice(context.Background(), "dev-200", "acct-1", "tok-1"); err != nil {
+			t.Fatalf("DELETE 200 success=true failed: %v", err)
+		}
+	})
+
+	t.Run("DELETE HTTP 200 with truncated or malformed JSON fails closed without echoing body", func(t *testing.T) {
+		const secret = "TRUNCATED_BODY_SECRET_444"
+		for name, body := range map[string]string{
+			"truncated json": `{"success":false,"message":"` + secret,
+			"non-json html":  `<html>proxy error ` + secret + `</html>`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(body))
+				}))
+				defer srv.Close()
+
+				cli := newTestClient(srv, profile.Default())
+				err := cli.DeleteDevice(context.Background(), "dev-trunc", "acct-1", "tok-1")
+				if err == nil || !strings.Contains(err.Error(), "invalid JSON response body") {
+					t.Fatalf("expected invalid JSON error for %s, got %v", name, err)
+				}
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("DELETE malformed JSON error leaked body secret: %v", err)
+				}
+			})
+		}
+	})
+}

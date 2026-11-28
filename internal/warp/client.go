@@ -328,6 +328,9 @@ func (c *Client) RegisterWireGuard(ctx context.Context, opts RegisterOptions) (*
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(resp.ID) == "" {
+		return nil, errors.New("Cloudflare API returned an unexpected registration payload (missing device id)")
+	}
 
 	// Guard 1: Verify Zero Trust team enrollment (expired JWTs can silently create a free device).
 	if !isTeamAccount(resp.Account) {
@@ -713,13 +716,51 @@ func (c *Client) doJSON(ctx context.Context, method, path string, extraHeaders m
 			return newAPIError(resp.StatusCode, respBytes)
 		}
 
-		if out != nil && len(bytes.TrimSpace(respBytes)) > 0 {
-			if err := json.Unmarshal(respBytes, out); err != nil {
+		if len(bytes.TrimSpace(respBytes)) > 0 {
+			if err := decodeAPIResponse(resp.StatusCode, respBytes, out); err != nil {
+				var apiErr *APIError
+				if errors.As(err, &apiErr) {
+					return apiErr
+				}
 				return fmt.Errorf("decode JSON response from %s %s: %w", method, path, err)
 			}
 		}
 		return nil
 	}
+}
+
+// decodeAPIResponse handles both Cloudflare v4 enveloped responses
+// ({"result": {...}, "success": true, "errors": [...]}) used by /v0/reg
+// and unwrapped flat JSON objects used by legacy endpoints.
+// Even when out is nil (e.g. DELETE), any non-empty body must be valid JSON and
+// must not carry "success": false; decode errors never echo raw response text.
+func decodeAPIResponse(statusCode int, respBytes []byte, out any) error {
+	var env struct {
+		Result  json.RawMessage `json:"result"`
+		Success *bool           `json:"success"`
+	}
+	if err := json.Unmarshal(respBytes, &env); err != nil {
+		return errors.New("invalid JSON response body")
+	}
+	if env.Success != nil && !*env.Success {
+		return newAPIError(statusCode, respBytes)
+	}
+	if out == nil {
+		return nil
+	}
+	if trimmed := bytes.TrimSpace(env.Result); len(trimmed) > 0 {
+		if bytes.Equal(trimmed, []byte("null")) {
+			return nil
+		}
+		if err := json.Unmarshal(trimmed, out); err != nil {
+			return errors.New("invalid JSON result payload")
+		}
+		return nil
+	}
+	if err := json.Unmarshal(respBytes, out); err != nil {
+		return errors.New("invalid JSON response payload")
+	}
+	return nil
 }
 
 func isTeamAccount(a AccountInfo) bool {
