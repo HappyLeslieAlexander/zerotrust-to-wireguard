@@ -1,0 +1,10 @@
+# Build artifacts
+/zerotrust-to-wireguard
+/bin/
+/dist/
+*.exe
+
+# Generated WireGuard configs and sensitive credentials
+*.conf
+out/
+.env
