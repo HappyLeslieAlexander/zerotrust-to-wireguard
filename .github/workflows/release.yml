@@ -1,0 +1,111 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Build & Publish Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      APP_NAME: zerotrust-to-wireguard
+    steps:
+      - name: Validate release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: tag '$RELEASE_TAG' must match semver format vMAJOR.MINOR.PATCH[-prerelease]" >&2
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '>=1.24.0'
+          check-latest: true
+          cache: false
+
+      - name: Run tests and vet
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -race -count=1 ./...
+          go vet ./...
+
+      - name: Cross-compile release archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist stage
+          mkdir -p dist
+
+          targets=(
+            "linux amd64"
+            "linux arm64"
+            "darwin amd64"
+            "darwin arm64"
+            "windows amd64"
+            "windows arm64"
+          )
+
+          for target in "${targets[@]}"; do
+            read -r goos goarch <<< "$target"
+            bin="$APP_NAME"
+            if [[ "$goos" == "windows" ]]; then
+              bin="${APP_NAME}.exe"
+            fi
+
+            stage_dir="stage/${APP_NAME}_${RELEASE_TAG}_${goos}_${goarch}"
+            mkdir -p "$stage_dir"
+
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath \
+              -ldflags="-s -w -X main.version=${RELEASE_TAG}" \
+              -o "${stage_dir}/${bin}" \
+              ./cmd/zerotrust-to-wireguard
+
+            cp README.md LICENSE "$stage_dir/"
+
+            archive_base="${APP_NAME}_${RELEASE_TAG}_${goos}_${goarch}"
+            if [[ "$goos" == "windows" ]]; then
+              (cd "$stage_dir" && zip -q -r "../../dist/${archive_base}.zip" .)
+            else
+              tar -C "$stage_dir" -czf "dist/${archive_base}.tar.gz" .
+            fi
+          done
+
+          rm -rf stage
+          (cd dist && LC_ALL=C sha256sum *.tar.gz *.zip > checksums.txt)
+          cat dist/checksums.txt
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          args=(
+            release create "$RELEASE_TAG"
+            dist/*
+            --title "$RELEASE_TAG"
+            --generate-notes
+            --verify-tag
+          )
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh "${args[@]}"

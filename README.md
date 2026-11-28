@@ -28,9 +28,9 @@
 
 > 传入自定义 `User-Agent` 字符串（例如 `"CloudflareOneAgent/1.12.7 CFNetwork/1568.100.1 Darwin/24.0.0"`）时，会原样保留该 `User-Agent`，并自动推断最匹配平台的最新 `CF-Client-Version`；也可通过 `--cf-client-version` 和 `--device-type` 显式覆盖。
 
-## 编译安装
+## 安装
 
-需要 Go 1.24+（无任何第三方依赖）：
+可直接从 [GitHub Releases](https://github.com/HappyLeslieAlexander/zerotrust-to-wireguard/releases) 下载对应平台（Linux / macOS / Windows，amd64 / arm64）的预编译二进制，或本地从源码编译（需要 Go 1.24+，无任何第三方依赖）：
 
 ```bash
 git clone https://github.com/HappyLeslieAlexander/zerotrust-to-wireguard.git
