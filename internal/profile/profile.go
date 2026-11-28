@@ -138,18 +138,18 @@ func Resolve(userAgent, cfClientVersion, deviceType string) ClientProfile {
 func inferFromCustomUA(ua string) ClientProfile {
 	lower := strings.ToLower(ua)
 	switch {
-	case strings.Contains(lower, "macos") || strings.Contains(lower, "mac os") ||
-		strings.Contains(lower, "macintosh"):
-		return presets["macos"]
-	case strings.Contains(lower, "ios") || strings.Contains(lower, "iphone") ||
-		strings.Contains(lower, "ipad") || strings.Contains(lower, "cfnetwork"):
+	// Check mobile indicators before macOS/Darwin because real iOS UAs contain "like Mac OS X" or "Darwin".
+	case strings.Contains(lower, "iphone") || strings.Contains(lower, "ipad") ||
+		strings.Contains(lower, "ipod") || strings.Contains(lower, "cfnetwork") ||
+		strings.Contains(lower, "ios"):
 		return presets["ios"]
-	case strings.Contains(lower, "darwin"):
+	case strings.Contains(lower, "android") || strings.Contains(lower, "okhttp"):
+		return presets["android"]
+	case strings.Contains(lower, "macos") || strings.Contains(lower, "mac os") ||
+		strings.Contains(lower, "macintosh") || strings.Contains(lower, "darwin"):
 		return presets["macos"]
 	case strings.Contains(lower, "windows") || strings.Contains(lower, "win64") || strings.Contains(lower, "win32"):
 		return presets["windows"]
-	case strings.Contains(lower, "android") || strings.Contains(lower, "okhttp"):
-		return presets["android"]
 	default:
 		return presets["linux"]
 	}

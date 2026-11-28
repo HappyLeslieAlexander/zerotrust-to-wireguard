@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,7 +24,12 @@ import (
 const (
 	DefaultAPIBase       = "https://api.cloudflareclient.com"
 	DefaultPeerPublicKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
-	DefaultEndpoint      = "engage.cloudflareclient.com:2408"
+	// DefaultEndpoint uses Cloudflare Zero Trust WireGuard ingress (162.159.193.0/24)
+	// rather than engage.cloudflareclient.com, which resolves to consumer WARP (162.159.192.1).
+	DefaultEndpoint = "162.159.193.1:2408"
+
+	maxAPIResponseBytes = 4 << 20
+	defaultRetryDelay   = 10 * time.Second
 )
 
 // Client communicates with the Cloudflare WARP / Zero Trust client orchestration API.
@@ -39,6 +45,7 @@ type Client struct {
 }
 
 // ValidateAPIBase verifies that apiBase is a clean HTTPS base URL (or HTTP only when allowInsecureHTTP is true).
+// Error messages omit the raw input URL so accidental embedded credentials or query tokens cannot leak.
 func ValidateAPIBase(apiBase string, allowInsecureHTTP bool) (string, error) {
 	base := strings.TrimRight(strings.TrimSpace(apiBase), "/")
 	if base == "" {
@@ -46,17 +53,17 @@ func ValidateAPIBase(apiBase string, allowInsecureHTTP bool) (string, error) {
 	}
 	u, err := url.Parse(base)
 	if err != nil {
-		return "", fmt.Errorf("invalid API base URL %q: %w", apiBase, err)
+		return "", errors.New("invalid --api-base URL: malformed syntax")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "https" && !(allowInsecureHTTP && scheme == "http") {
-		return "", fmt.Errorf("API base URL %q must use https://", apiBase)
+		return "", errors.New("invalid --api-base URL: must use https://")
 	}
 	if u.Host == "" {
-		return "", fmt.Errorf("API base URL %q is missing host", apiBase)
+		return "", errors.New("invalid --api-base URL: missing host")
 	}
 	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return "", fmt.Errorf("API base URL %q must not contain credentials, query, or fragment", apiBase)
+		return "", errors.New("invalid --api-base URL: must not contain credentials, query, or fragment")
 	}
 	return base, nil
 }
@@ -92,13 +99,14 @@ func defaultSleep(ctx context.Context, d time.Duration) error {
 
 // RegisterOptions configures a WireGuard device registration request.
 type RegisterOptions struct {
-	TeamToken    string
-	PublicKey    string
-	DeviceName   string // Custom hostname displayed in Cloudflare Zero Trust dashboard
-	Model        string
-	OSVersion    string
-	SerialNumber string
-	Locale       string
+	TeamToken      string
+	TokenExpiresAt time.Time // Optional JWT expiry used to avoid futile rate-limit retries
+	PublicKey      string
+	DeviceName     string // Custom hostname displayed in Cloudflare Zero Trust dashboard
+	Model          string
+	OSVersion      string
+	SerialNumber   string
+	Locale         string
 }
 
 type registrationPayload struct {
@@ -183,10 +191,11 @@ type PolicyInfo struct {
 type APIError struct {
 	StatusCode  int
 	ErrorCodes  []int
+	RetryAfter  time.Duration
 	rateLimited bool
 }
 
-func newAPIError(statusCode int, body []byte) *APIError {
+func newAPIError(statusCode int, body []byte, retryAfter time.Duration) *APIError {
 	codes := extractCloudflareErrorCodes(body)
 	rateLimited := statusCode == http.StatusTooManyRequests ||
 		bytes.Contains(body, []byte("error code: 1015")) ||
@@ -202,8 +211,28 @@ func newAPIError(statusCode int, body []byte) *APIError {
 	return &APIError{
 		StatusCode:  statusCode,
 		ErrorCodes:  codes,
+		RetryAfter:  retryAfter,
 		rateLimited: rateLimited,
 	}
+}
+
+func parseRetryAfter(val string, now time.Time) time.Duration {
+	v := strings.TrimSpace(val)
+	if v == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs > 0 {
+			return time.Duration(secs) * time.Second
+		}
+		return 0
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		if d := t.Sub(now); d > 0 {
+			return d
+		}
+	}
+	return 0
 }
 
 func (e *APIError) Error() string {
@@ -324,12 +353,12 @@ func (c *Client) RegisterWireGuard(ctx context.Context, opts RegisterOptions) (*
 		Locale:       locale,
 	}
 
-	resp, err := c.registerWithRetry(ctx, opts.TeamToken, payload)
+	resp, err := c.registerWithRetry(ctx, opts.TeamToken, opts.TokenExpiresAt, payload)
 	if err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(resp.ID) == "" {
-		return nil, errors.New("Cloudflare API returned an unexpected registration payload (missing device id)")
+		return nil, errors.New("Cloudflare API returned an unexpected registration payload (missing device id); please check your Cloudflare Zero Trust dashboard to verify whether a device was created")
 	}
 
 	// Guard 1: Verify Zero Trust team enrollment (expired JWTs can silently create a free device).
@@ -347,9 +376,9 @@ func (c *Client) RegisterWireGuard(ctx context.Context, opts RegisterOptions) (*
 	// Guard 3: Ensure custom hostname took effect; if POST /v0/reg ignored "name", follow up with PATCH
 	// and verify the final confirmed name (via PATCH response or fallback GET).
 	if deviceName != "" && resp.Name != deviceName {
-		if resp.ID == "" || resp.Token == "" {
-			return nil, fmt.Errorf("%w: requested %q, server reported %q (missing device credentials for PATCH/verification)",
-				ErrDeviceNameUnconfirmed, deviceName, resp.Name)
+		if strings.TrimSpace(resp.Token) == "" {
+			return nil, fmt.Errorf("%w: requested %q, server reported %q%s",
+				ErrDeviceNameUnconfirmed, deviceName, resp.Name, c.cleanupDevice(ctx, resp))
 		}
 		patched, patchErr := c.patchDeviceName(ctx, resp.ID, resp.Account.ID, resp.Token, deviceName, opts.PublicKey)
 		if patchErr != nil {
@@ -394,6 +423,11 @@ func (c *Client) RegisterWireGuard(ctx context.Context, opts RegisterOptions) (*
 		}
 	}
 
+	// Guard 4: Ensure rollback credentials are present before treating registration as complete.
+	if strings.TrimSpace(resp.Token) == "" {
+		return nil, fmt.Errorf("Cloudflare API returned an incomplete registration response (missing device token)%s", c.cleanupDevice(ctx, resp))
+	}
+
 	return resp, nil
 }
 
@@ -409,8 +443,9 @@ func (c *Client) verifyWireGuardProtocol(ctx context.Context, resp *Registration
 	}
 
 	// POST response did not carry policy.tunnel_protocol; perform a GET lookup and do not ignore errors.
-	if resp.ID == "" || resp.Token == "" {
-		return fmt.Errorf("%w (registration response missing policy.tunnel_protocol and device credentials for verification)", ErrProtocolUnconfirmed)
+	if strings.TrimSpace(resp.ID) == "" || strings.TrimSpace(resp.Token) == "" {
+		return fmt.Errorf("%w (registration response missing policy.tunnel_protocol and device credentials for verification)%s",
+			ErrProtocolUnconfirmed, c.cleanupDevice(ctx, resp))
 	}
 	fetched, fetchErr := c.getDevice(ctx, resp.ID, resp.Account.ID, resp.Token)
 	if fetchErr != nil {
@@ -462,8 +497,12 @@ func classifyProtocol(resp *RegistrationResponse, allowTunnelTypeFallback bool) 
 	return protocolUnknown, ""
 }
 
-func (c *Client) registerWithRetry(ctx context.Context, teamToken string, payload registrationPayload) (*RegistrationResponse, error) {
+func (c *Client) registerWithRetry(ctx context.Context, teamToken string, tokenExpiresAt time.Time, payload registrationPayload) (*RegistrationResponse, error) {
 	const maxAttempts = 3
+	nowFn := c.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		var resp RegistrationResponse
@@ -476,11 +515,19 @@ func (c *Client) registerWithRetry(ctx context.Context, teamToken string, payloa
 		lastErr = err
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.isRateLimited() && attempt < maxAttempts-1 {
+			wait := defaultRetryDelay
+			if apiErr.RetryAfter > 0 {
+				wait = apiErr.RetryAfter
+			}
+			if !tokenExpiresAt.IsZero() && !nowFn().Add(wait).Before(tokenExpiresAt) {
+				return nil, fmt.Errorf("%w: cannot wait %s for rate-limit retry before Team Token expires at %s; please re-authenticate for a fresh token",
+					apiErr, wait.Round(time.Second), tokenExpiresAt.Local().Format("15:04:05"))
+			}
 			sleepFn := c.Sleep
 			if sleepFn == nil {
 				sleepFn = defaultSleep
 			}
-			if sErr := sleepFn(ctx, 10*time.Second); sErr != nil {
+			if sErr := sleepFn(ctx, wait); sErr != nil {
 				return nil, sErr
 			}
 			continue
@@ -566,15 +613,19 @@ func (c *Client) DeleteDevice(ctx context.Context, deviceID, accountID, deviceTo
 }
 
 func (c *Client) cleanupDevice(ctx context.Context, resp *RegistrationResponse) string {
-	if resp == nil || resp.ID == "" || resp.Token == "" {
-		return " (no device ID/token available for auto-cleanup)"
+	if resp == nil || strings.TrimSpace(resp.ID) == "" {
+		return " (no device ID/token available for auto-cleanup; please check Cloudflare Zero Trust dashboard)"
+	}
+	id := strings.TrimSpace(resp.ID)
+	if strings.TrimSpace(resp.Token) == "" {
+		return fmt.Sprintf(" (device %s may have been created on Cloudflare, but response omitted device token for auto-delete; please check and delete device %s manually in Cloudflare Zero Trust dashboard)", id, id)
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if err := c.DeleteDevice(cleanupCtx, resp.ID, resp.Account.ID, resp.Token); err != nil {
-		return fmt.Sprintf(" (auto-delete of device %s failed: %v; please delete device %s manually in Cloudflare Zero Trust dashboard)", resp.ID, err, resp.ID)
+	if err := c.DeleteDevice(cleanupCtx, id, resp.Account.ID, resp.Token); err != nil {
+		return fmt.Sprintf(" (auto-delete of device %s failed: %v; please delete device %s manually in Cloudflare Zero Trust dashboard)", id, err, id)
 	}
-	return fmt.Sprintf(" (auto-deleted device %s)", resp.ID)
+	return fmt.Sprintf(" (auto-deleted device %s)", id)
 }
 
 func classifyTransportError(err error) string {
@@ -706,21 +757,37 @@ func (c *Client) doJSON(ctx context.Context, method, path string, extraHeaders m
 			continue
 		}
 
-		respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes+1))
 		_ = resp.Body.Close()
 		if readErr != nil {
 			return fmt.Errorf("read response from %s %s (%s): %s", method, path, baseURL.Host, classifyTransportError(readErr))
 		}
+		if len(respBytes) > maxAPIResponseBytes {
+			if method == http.MethodPost && path == "/v0/reg" {
+				return fmt.Errorf("response from %s %s (%s) exceeded maximum allowed size (%d bytes); registration may have been created on Cloudflare—please check your Zero Trust dashboard",
+					method, path, baseURL.Host, maxAPIResponseBytes)
+			}
+			return fmt.Errorf("response from %s %s (%s) exceeded maximum allowed size (%d bytes)",
+				method, path, baseURL.Host, maxAPIResponseBytes)
+		}
 
+		nowFn := c.Now
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), nowFn())
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return newAPIError(resp.StatusCode, respBytes)
+			return newAPIError(resp.StatusCode, respBytes, retryAfter)
 		}
 
 		if len(bytes.TrimSpace(respBytes)) > 0 {
-			if err := decodeAPIResponse(resp.StatusCode, respBytes, out); err != nil {
+			if err := decodeAPIResponse(resp.StatusCode, respBytes, retryAfter, out); err != nil {
 				var apiErr *APIError
 				if errors.As(err, &apiErr) {
 					return apiErr
+				}
+				if method == http.MethodPost && path == "/v0/reg" {
+					return fmt.Errorf("decode JSON response from %s %s: %w (registration may have been created on Cloudflare—please check your Zero Trust dashboard)", method, path, err)
 				}
 				return fmt.Errorf("decode JSON response from %s %s: %w", method, path, err)
 			}
@@ -734,7 +801,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, extraHeaders m
 // and unwrapped flat JSON objects used by legacy endpoints.
 // Even when out is nil (e.g. DELETE), any non-empty body must be valid JSON and
 // must not carry "success": false; decode errors never echo raw response text.
-func decodeAPIResponse(statusCode int, respBytes []byte, out any) error {
+func decodeAPIResponse(statusCode int, respBytes []byte, retryAfter time.Duration, out any) error {
 	var env struct {
 		Result  json.RawMessage `json:"result"`
 		Success *bool           `json:"success"`
@@ -743,7 +810,7 @@ func decodeAPIResponse(statusCode int, respBytes []byte, out any) error {
 		return errors.New("invalid JSON response body")
 	}
 	if env.Success != nil && !*env.Success {
-		return newAPIError(statusCode, respBytes)
+		return newAPIError(statusCode, respBytes, retryAfter)
 	}
 	if out == nil {
 		return nil

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -21,13 +22,18 @@ import (
 	"github.com/HappyLeslieAlexander/zerotrust-to-wireguard/internal/wireguard"
 )
 
-var version = "0.1.0"
+var (
+	version            = "0.1.0"
+	errWaitUnsupported = errors.New("poll/select wait not supported for this input")
+	waitFileReadableFn = waitFileReadable // overridden in tests to exercise fallback path
+)
 
 type cliOptions struct {
 	// Auth
-	org   string
-	email string
-	token string
+	org      string
+	email    string
+	token    string
+	envToken string // CF_WARP_TOKEN fallback (lower priority than explicit CLI auth flags)
 
 	// Client identity & device metadata
 	userAgent       string
@@ -38,16 +44,7 @@ type cliOptions struct {
 	osVersion       string
 	serial          string
 	locale          string
-
-	// WireGuard rendering
-	endpoint   string
-	dns        string
-	mtu        int
-	allowedIPs string
-	keepalive  int
-	ipv4Only   bool
-	noReserved bool
-	privateKey string
+	privateKey      string
 
 	// Network & output
 	apiBase      string
@@ -58,7 +55,10 @@ type cliOptions struct {
 	showVersion  bool
 
 	userAgentSet      bool
-	allowInsecureHTTP bool // test hook only
+	privateKeySet     bool
+	tokenSet          bool
+	allowInsecureHTTP bool   // test hook only
+	accessBaseURL     string // test hook only
 }
 
 func main() {
@@ -81,10 +81,9 @@ func main() {
 		return
 	}
 
-	// Read CF_WARP_TOKEN only after flag parsing so PrintDefaults never leaks secrets in --help.
-	if strings.TrimSpace(opts.token) == "" {
-		opts.token = os.Getenv("CF_WARP_TOKEN")
-	}
+	// Read CF_WARP_TOKEN only after flag parsing so PrintDefaults never leaks secrets in --help,
+	// and keep it separate from explicit --token so explicit --org/--email OTP flags win.
+	opts.envToken = os.Getenv("CF_WARP_TOKEN")
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -114,15 +113,6 @@ func parseFlags(args []string, errOut io.Writer) (cliOptions, error) {
 	fs.StringVar(&opts.osVersion, "os-version", "", "OS version string reported to Cloudflare (optional)")
 	fs.StringVar(&opts.serial, "serial", "", "Device serial number reported to Cloudflare (default: random 16-char hex)")
 	fs.StringVar(&opts.locale, "locale", "en_US", "Client locale reported to Cloudflare")
-
-	// WireGuard config
-	fs.StringVar(&opts.endpoint, "endpoint", "", "Override WireGuard endpoint (e.g. 162.159.192.1:2408)")
-	fs.StringVar(&opts.dns, "dns", "", `Override DNS servers (default: "162.159.36.1, 2606:4700:4700::1111"; use "none" to omit)`)
-	fs.IntVar(&opts.mtu, "mtu", wireguard.DefaultMTU, "WireGuard interface MTU")
-	fs.StringVar(&opts.allowedIPs, "allowed-ips", "", `AllowedIPs CIDR list (default: "0.0.0.0/0, ::/0", or "0.0.0.0/0" with --ipv4-only)`)
-	fs.IntVar(&opts.keepalive, "keepalive", wireguard.DefaultKeepalive, "PersistentKeepalive interval in seconds (0 to omit)")
-	fs.BoolVar(&opts.ipv4Only, "ipv4-only", false, "Only include IPv4 Address/AllowedIPs/DNS")
-	fs.BoolVar(&opts.noReserved, "no-reserved", false, "Comment out Reserved field instead of writing it under [Peer]")
 	fs.StringVar(&opts.privateKey, "private-key", "", "Reuse an existing base64 WireGuard private key instead of generating a new one")
 
 	// Network & output
@@ -157,9 +147,19 @@ Flags:
 	if err := fs.Parse(args); err != nil {
 		return opts, err
 	}
+	if fs.NArg() > 0 {
+		err := fmt.Errorf("unexpected positional arguments (%d extra argument(s); all options must be passed as flags)", fs.NArg())
+		fmt.Fprintln(errOut, err)
+		return opts, err
+	}
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "user-agent" {
+		switch f.Name {
+		case "user-agent":
 			opts.userAgentSet = true
+		case "private-key":
+			opts.privateKeySet = true
+		case "token":
+			opts.tokenSet = true
 		}
 	})
 	return opts, nil
@@ -175,17 +175,14 @@ func run(ctx context.Context, opts cliOptions, stdin io.Reader, stdout, stderr i
 			return fmt.Errorf("invalid --org: %w", err)
 		}
 	}
-	renderOpts := wireguard.RenderOptions{
-		Endpoint:        opts.endpoint,
-		DNS:             opts.dns,
-		MTU:             opts.mtu,
-		AllowedIPs:      opts.allowedIPs,
-		Keepalive:       opts.keepalive,
-		IPv4Only:        opts.ipv4Only,
-		IncludeReserved: !opts.noReserved,
+
+	// Explicit --token="" or conflicting explicit --token + --email must fail before any network/prompt I/O.
+	if opts.tokenSet && strings.TrimSpace(opts.token) == "" {
+		return errors.New("invalid --token: value cannot be empty")
 	}
-	if err := wireguard.ValidateRenderOptions(renderOpts); err != nil {
-		return err
+	explicitToken := opts.tokenSet || strings.TrimSpace(opts.token) != ""
+	if explicitToken && strings.TrimSpace(opts.email) != "" {
+		return errors.New("conflicting authentication flags: --token cannot be combined with --email")
 	}
 
 	transport, err := buildTransport(opts.proxyURL)
@@ -193,9 +190,9 @@ func run(ctx context.Context, opts cliOptions, stdin io.Reader, stdout, stderr i
 		return err
 	}
 
-	// Pre-check private key format if user supplied one.
+	// Explicit --private-key (even if empty/whitespace) must validate instead of silently generating a new key.
 	var kp warp.KeyPair
-	if strings.TrimSpace(opts.privateKey) != "" {
+	if opts.privateKeySet || opts.privateKey != "" {
 		kp, err = warp.KeyPairFromPrivateKey(opts.privateKey)
 	} else {
 		kp, err = warp.GenerateKeyPair()
@@ -204,13 +201,18 @@ func run(ctx context.Context, opts cliOptions, stdin io.Reader, stdout, stderr i
 		return err
 	}
 
-	reader := bufio.NewReader(stdin)
-	interactive := strings.TrimSpace(opts.token) == "" && (strings.TrimSpace(opts.org) == "" || strings.TrimSpace(opts.email) == "")
+	reader := newLineReader(stdin)
+	hasExplicitOTP := strings.TrimSpace(opts.org) != "" && strings.TrimSpace(opts.email) != ""
+	hasEnvToken := strings.TrimSpace(opts.envToken) != ""
+	interactive := !explicitToken && !hasExplicitOTP && !hasEnvToken
 
 	// In interactive mode, let user pick platform/User-Agent if not explicitly passed via --user-agent.
 	uaInput := opts.userAgent
 	if interactive && !opts.userAgentSet {
-		uaInput = promptDefault(reader, stderr, "Client platform / User-Agent (linux|macos|windows|android|ios or custom)", "linux")
+		uaInput, err = promptDefault(ctx, reader, stderr, "Client platform / User-Agent (linux|macos|windows|android|ios or custom)", "linux")
+		if err != nil {
+			return err
+		}
 	}
 	prof := profile.Resolve(uaInput, opts.cfClientVersion, opts.deviceType)
 
@@ -218,7 +220,10 @@ func run(ctx context.Context, opts cliOptions, stdin io.Reader, stdout, stderr i
 	hostname := strings.TrimSpace(opts.hostname)
 	if hostname == "" && interactive {
 		defaultHost, _ := os.Hostname()
-		hostname = promptDefault(reader, stderr, "Custom device hostname (shown in CF Zero Trust Devices)", defaultHost)
+		hostname, err = promptDefault(ctx, reader, stderr, "Custom device hostname (shown in CF Zero Trust Devices)", defaultHost)
+		if err != nil {
+			return err
+		}
 	}
 	if hostname == "" {
 		hostname, _ = os.Hostname()
@@ -229,15 +234,32 @@ func run(ctx context.Context, opts cliOptions, stdin io.Reader, stdout, stderr i
 		}
 	}
 
-	// Pre-check known destination file before registering a remote device.
-	if outPath := strings.TrimSpace(opts.outPath); outPath != "" && outPath != "-" && !opts.force {
-		if _, statErr := os.Stat(outPath); statErr == nil {
-			return fmt.Errorf("output file %q already exists (use --force to overwrite)", outPath)
+	// Normalize output target once so preflight and final delivery always agree (e.g. "--out ' - '" -> stdout).
+	normalizedOut := strings.TrimSpace(opts.outPath)
+	toStdout := normalizedOut == "-"
+	if !toStdout {
+		preflightPath := normalizedOut
+		isDefaultOut := false
+		if preflightPath == "" && hostname != "" {
+			preflightPath = wireguard.SafeFilename(hostname, "")
+			isDefaultOut = true
 		}
-	} else if strings.TrimSpace(opts.outPath) == "" && hostname != "" && !opts.force {
-		candidate := wireguard.SafeFilename(hostname, "")
-		if _, statErr := os.Stat(candidate); statErr == nil {
-			return fmt.Errorf("default output file %q already exists (use --out or --force to overwrite)", candidate)
+		if preflightPath != "" {
+			info, statErr := os.Stat(preflightPath)
+			switch {
+			case statErr == nil:
+				if info.IsDir() {
+					return fmt.Errorf("output path %q is a directory", preflightPath)
+				}
+				if !opts.force {
+					if isDefaultOut {
+						return fmt.Errorf("default output file %q already exists (use --out or --force to overwrite)", preflightPath)
+					}
+					return fmt.Errorf("output file %q already exists (use --force to overwrite)", preflightPath)
+				}
+			case !errors.Is(statErr, os.ErrNotExist):
+				return fmt.Errorf("cannot access output path %q: %w", preflightPath, statErr)
+			}
 		}
 	}
 
@@ -247,13 +269,13 @@ func run(ctx context.Context, opts cliOptions, stdin io.Reader, stdout, stderr i
 		return err
 	}
 	fmt.Fprintf(stderr, "[ok] Team Token local format check passed (payload/expiry only, not yet verified by Cloudflare; email: %s, issuer: %s, expires: %s)\n",
-		nonEmpty(claims.Email, "unknown"),
-		nonEmpty(claims.Issuer, "unknown"),
+		nonEmpty(sanitizeLogField(claims.Email), "unknown"),
+		nonEmpty(sanitizeLogField(claims.Issuer), "unknown"),
 		time.Unix(claims.Exp, 0).Local().Format("15:04:05"))
 
 	// Step 2: Register Zero Trust WireGuard device.
 	fmt.Fprintf(stderr, "[..] Registering WireGuard device (User-Agent: %s, CF-Client-Version: %s, Hostname: %s)...\n",
-		prof.UserAgent, prof.CFClientVersion, nonEmpty(hostname, "(default)"))
+		sanitizeLogField(prof.UserAgent), sanitizeLogField(prof.CFClientVersion), nonEmpty(hostname, "(default)"))
 
 	httpClient := &http.Client{
 		Timeout:   30 * time.Second,
@@ -262,14 +284,19 @@ func run(ctx context.Context, opts cliOptions, stdin io.Reader, stdout, stderr i
 	apiClient := warp.NewClient(opts.apiBase, prof, httpClient)
 	apiClient.AllowInsecureHTTP = opts.allowInsecureHTTP
 
+	var tokenExpiresAt time.Time
+	if claims.Exp > 0 {
+		tokenExpiresAt = time.Unix(claims.Exp, 0)
+	}
 	resp, err := apiClient.RegisterWireGuard(ctx, warp.RegisterOptions{
-		TeamToken:    teamToken,
-		PublicKey:    kp.PublicKey,
-		DeviceName:   hostname,
-		Model:        opts.model,
-		OSVersion:    opts.osVersion,
-		SerialNumber: opts.serial,
-		Locale:       opts.locale,
+		TeamToken:      teamToken,
+		TokenExpiresAt: tokenExpiresAt,
+		PublicKey:      kp.PublicKey,
+		DeviceName:     hostname,
+		Model:          opts.model,
+		OSVersion:      opts.osVersion,
+		SerialNumber:   opts.serial,
+		Locale:         opts.locale,
 	})
 	if err != nil {
 		if errors.Is(err, warp.ErrMasquePolicy) {
@@ -290,13 +317,13 @@ func run(ctx context.Context, opts cliOptions, stdin io.Reader, stdout, stderr i
 	}
 
 	// Step 3: Extract and render generic WireGuard config.
-	wgCfg, err := wireguard.Extract(resp, kp.PrivateKey, renderOpts)
+	wgCfg, err := wireguard.Extract(resp, kp.PrivateKey)
 	if err != nil {
 		return rollback(err)
 	}
 	rendered := wgCfg.Render()
 
-	if opts.outPath == "-" {
+	if toStdout {
 		ignoreSIGPIPE()
 		if _, err := io.WriteString(stdout, rendered); err != nil {
 			return rollback(fmt.Errorf("write config to stdout: %w", err))
@@ -304,7 +331,7 @@ func run(ctx context.Context, opts cliOptions, stdin io.Reader, stdout, stderr i
 		return nil
 	}
 
-	outPath := strings.TrimSpace(opts.outPath)
+	outPath := normalizedOut
 	if outPath == "" {
 		outPath = wireguard.SafeFilename(nonEmpty(wgCfg.DeviceName, hostname), wgCfg.DeviceID)
 	}
@@ -319,7 +346,7 @@ func run(ctx context.Context, opts cliOptions, stdin io.Reader, stdout, stderr i
   Hostname:     %s
   Account:      %s (%s)
   Address:      %s%s
-  Endpoint:     %s
+  Endpoint:     %s%s
   Reserved:     %s
   Client:       %s (%s)
 
@@ -332,18 +359,19 @@ Warning: The config file contains your WireGuard private key. Keep it secret.
 		nonEmpty(wgCfg.Organization, "-"),
 		nonEmpty(wgCfg.AccountType, "team"),
 		wgCfg.AddressV4,
-		formatOptionalV6(wgCfg.AddressV6, opts.ipv4Only),
+		formatOptionalV6(wgCfg.AddressV6),
 		wgCfg.Endpoint,
+		formatOptionalV6(wgCfg.EndpointV6),
 		nonEmpty(wgCfg.ReservedCSV(), "(none)"),
-		prof.UserAgent,
-		prof.CFClientVersion,
+		sanitizeLogField(prof.UserAgent),
+		sanitizeLogField(prof.CFClientVersion),
 	)
 	return nil
 }
 
-func obtainTeamToken(ctx context.Context, reader *bufio.Reader, stderr io.Writer, opts cliOptions, transport http.RoundTripper) (string, access.TokenClaims, error) {
-	// Direct --token / CF_WARP_TOKEN
-	if strings.TrimSpace(opts.token) != "" {
+func obtainTeamToken(ctx context.Context, reader *lineReader, stderr io.Writer, opts cliOptions, transport http.RoundTripper) (string, access.TokenClaims, error) {
+	// 1. Explicit --token
+	if opts.tokenSet || strings.TrimSpace(opts.token) != "" {
 		tok := access.CleanToken(opts.token)
 		claims, err := access.ValidateEnrollmentJWT(tok, opts.org, time.Now())
 		if err != nil {
@@ -352,28 +380,47 @@ func obtainTeamToken(ctx context.Context, reader *bufio.Reader, stderr io.Writer
 		return tok, claims, nil
 	}
 
-	// Direct OTP flags (--org and --email)
+	// 2. Explicit OTP flags (--org and --email) take precedence over ambient CF_WARP_TOKEN env.
 	if strings.TrimSpace(opts.org) != "" && strings.TrimSpace(opts.email) != "" {
-		return runOTPLogin(ctx, reader, stderr, opts.org, opts.email, transport)
+		return runOTPLogin(ctx, reader, stderr, opts, opts.org, opts.email, transport)
 	}
 
-	// Interactive mode: choose between OTP email login and browser SSO token paste.
+	// 3. Ambient CF_WARP_TOKEN env fallback when no explicit auth method was chosen.
+	if strings.TrimSpace(opts.envToken) != "" {
+		tok := access.CleanToken(opts.envToken)
+		claims, err := access.ValidateEnrollmentJWT(tok, opts.org, time.Now())
+		if err != nil {
+			return "", access.TokenClaims{}, fmt.Errorf("invalid CF_WARP_TOKEN: %w", err)
+		}
+		return tok, claims, nil
+	}
+
+	// 4. Interactive mode: choose between OTP email login and browser SSO token paste.
 	fmt.Fprintln(stderr, "Select authentication method:")
 	fmt.Fprintln(stderr, "  1) Local email One-time PIN (OTP) login")
 	fmt.Fprintln(stderr, "  2) Paste Team Token from browser login (supports Google/GitHub/Okta SSO)")
-	choice := promptDefault(reader, stderr, "Choice [1/2]", "1")
+	choice, err := promptDefault(ctx, reader, stderr, "Choice [1/2]", "1")
+	if err != nil {
+		return "", access.TokenClaims{}, err
+	}
 
 	switch choice {
 	case "1":
 		org := strings.TrimSpace(opts.org)
 		if org == "" {
-			org = promptRequired(reader, stderr, "Zero Trust organization name (xxx from xxx.cloudflareaccess.com)")
+			org, err = promptRequired(ctx, reader, stderr, "Zero Trust organization name (xxx from xxx.cloudflareaccess.com)")
+			if err != nil {
+				return "", access.TokenClaims{}, err
+			}
 		}
 		email := strings.TrimSpace(opts.email)
 		if email == "" {
-			email = promptRequired(reader, stderr, "Login email")
+			email, err = promptRequired(ctx, reader, stderr, "Login email")
+			if err != nil {
+				return "", access.TokenClaims{}, err
+			}
 		}
-		return runOTPLogin(ctx, reader, stderr, org, email, transport)
+		return runOTPLogin(ctx, reader, stderr, opts, org, email, transport)
 
 	case "2":
 		org := strings.TrimSpace(opts.org)
@@ -387,7 +434,10 @@ func obtainTeamToken(ctx context.Context, reader *bufio.Reader, stderr io.Writer
 			fmt.Fprintln(stderr, "\nOpen https://<your-org>.cloudflareaccess.com/warp in your browser and sign in.")
 		}
 		fmt.Fprintln(stderr, "After login, copy the team token (or com.cloudflare.warp://... callback URL) immediately (valid ~60s).")
-		raw := promptRequired(reader, stderr, "Paste Team Token or callback URL")
+		raw, err := promptRequired(ctx, reader, stderr, "Paste Team Token or callback URL")
+		if err != nil {
+			return "", access.TokenClaims{}, err
+		}
 		tok := access.CleanToken(raw)
 		claims, err := access.ValidateEnrollmentJWT(tok, org, time.Now())
 		if err != nil {
@@ -400,10 +450,14 @@ func obtainTeamToken(ctx context.Context, reader *bufio.Reader, stderr io.Writer
 	}
 }
 
-func runOTPLogin(ctx context.Context, reader *bufio.Reader, stderr io.Writer, org, email string, transport http.RoundTripper) (string, access.TokenClaims, error) {
+func runOTPLogin(ctx context.Context, reader *lineReader, stderr io.Writer, opts cliOptions, org, email string, transport http.RoundTripper) (string, access.TokenClaims, error) {
 	sess, err := access.NewOTPSession(org, transport)
 	if err != nil {
 		return "", access.TokenClaims{}, err
+	}
+	if opts.accessBaseURL != "" {
+		sess.BaseURL = opts.accessBaseURL
+		sess.AllowInsecureHTTP = opts.allowInsecureHTTP
 	}
 	loginURL, err := access.WarpLoginURL(org)
 	if err != nil {
@@ -413,11 +467,14 @@ func runOTPLogin(ctx context.Context, reader *bufio.Reader, stderr io.Writer, or
 	if _, err := sess.Start(ctx); err != nil {
 		return "", access.TokenClaims{}, err
 	}
-	fmt.Fprintf(stderr, "[2/3] Requesting One-time PIN email for %s ...\n", email)
+	fmt.Fprintf(stderr, "[2/3] Requesting One-time PIN email for %s ...\n", sanitizeLogField(email))
 	if err := sess.SubmitEmail(ctx, email); err != nil {
 		return "", access.TokenClaims{}, err
 	}
-	code := promptRequired(reader, stderr, "[3/3] Enter verification code from email")
+	code, err := promptRequired(ctx, reader, stderr, "[3/3] Enter verification code from email")
+	if err != nil {
+		return "", access.TokenClaims{}, err
+	}
 	tok, claims, err := sess.SubmitCode(ctx, code)
 	if err != nil {
 		return "", access.TokenClaims{}, err
@@ -432,36 +489,251 @@ func buildTransport(proxyRaw string) (http.RoundTripper, error) {
 		return base, nil
 	}
 	u, err := url.Parse(strings.TrimSpace(proxyRaw))
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return nil, fmt.Errorf("invalid --proxy URL %q (expected e.g. http://127.0.0.1:7890 or socks5://127.0.0.1:1080)", proxyRaw)
+	if err != nil || u.Scheme == "" || u.Host == "" || u.Hostname() == "" {
+		return nil, errors.New("invalid --proxy URL: expected scheme://host[:port] (supported: http, https, socks5, socks5h)")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, errors.New("invalid --proxy URL: unsupported scheme (supported: http, https, socks5, socks5h)")
 	}
 	base.Proxy = http.ProxyURL(u)
 	return base, nil
 }
 
-func promptDefault(reader *bufio.Reader, stderr io.Writer, label, def string) string {
+// lineReader reads lines with context cancellation and clean EOF handling.
+// Goroutine-reclaimed cancellation is guaranteed for:
+//   - *os.File on Darwin/Linux (fd < 1024) via select(2) (no background goroutine),
+//   - readers implementing SetReadDeadline (deadline loop, no background goroutine),
+//   - *os.File on Windows when CancelIoEx succeeds (actively unblocks and reaps the reader goroutine),
+//   - owned io.Closer inputs constructed with closeOnCancel=true (closed and reaped on cancel).
+//
+// For a borrowed, non-interruptible io.Reader (or if platform cancellation fails), cancellation
+// returns ctx.Err() immediately (allowing one-shot CLI exit) without closing the caller's reader.
+type lineReader struct {
+	file          *os.File
+	raw           io.Reader
+	br            *bufio.Reader
+	buf           []byte
+	useFallback   bool
+	closeOnCancel bool
+}
+
+type readDeadliner interface {
+	SetReadDeadline(time.Time) error
+}
+
+func newLineReader(r io.Reader) *lineReader {
+	if f, ok := r.(*os.File); ok {
+		return &lineReader{file: f, raw: r}
+	}
+	return &lineReader{raw: r, br: bufio.NewReader(r)}
+}
+
+func (lr *lineReader) readLine(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if lr.useFallback {
+		return lr.readLineFallback(ctx)
+	}
+	if lr.file != nil {
+		return lr.readLineFile(ctx)
+	}
+	if dl, ok := lr.raw.(readDeadliner); ok {
+		if line, handled, err := lr.readLineDeadline(ctx, dl); handled {
+			return line, err
+		}
+	}
+	lr.useFallback = true
+	return lr.readLineFallback(ctx)
+}
+
+func (lr *lineReader) readLineFile(ctx context.Context) (string, error) {
+	for {
+		if idx := bytes.IndexByte(lr.buf, '\n'); idx >= 0 {
+			line := string(lr.buf[:idx+1])
+			lr.buf = lr.buf[idx+1:]
+			return line, nil
+		}
+		ready, err := waitFileReadableFn(ctx, lr.file)
+		if errors.Is(err, errWaitUnsupported) {
+			if line, handled, dlErr := lr.readLineDeadline(ctx, lr.file); handled {
+				return line, dlErr
+			}
+			// Initialize the buffered fallback reader exactly once while keeping lr.file intact
+			// for platform cancellation (e.g. Windows CancelIoEx), so pre-buffered lines are never lost.
+			if lr.br == nil {
+				if len(lr.buf) > 0 {
+					lr.br = bufio.NewReader(io.MultiReader(bytes.NewReader(lr.buf), lr.file))
+					lr.buf = nil
+				} else {
+					lr.br = bufio.NewReader(lr.file)
+				}
+			}
+			lr.useFallback = true
+			return lr.readLineFallback(ctx)
+		}
+		if err != nil {
+			return "", err
+		}
+		if !ready {
+			continue
+		}
+		var tmp [256]byte
+		n, readErr := lr.file.Read(tmp[:])
+		if n > 0 {
+			lr.buf = append(lr.buf, tmp[:n]...)
+			if idx := bytes.IndexByte(lr.buf, '\n'); idx >= 0 {
+				line := string(lr.buf[:idx+1])
+				lr.buf = lr.buf[idx+1:]
+				return line, nil
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				if len(lr.buf) > 0 {
+					line := string(lr.buf)
+					lr.buf = nil
+					return line, nil
+				}
+				return "", io.EOF
+			}
+			return "", readErr
+		}
+	}
+}
+
+func (lr *lineReader) readLineDeadline(ctx context.Context, dl readDeadliner) (string, bool, error) {
+	if err := dl.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+		return "", false, nil
+	}
+	defer func() { _ = dl.SetReadDeadline(time.Time{}) }()
+	for {
+		if idx := bytes.IndexByte(lr.buf, '\n'); idx >= 0 {
+			line := string(lr.buf[:idx+1])
+			lr.buf = lr.buf[idx+1:]
+			return line, true, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return "", true, err
+		}
+		_ = dl.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		var tmp [256]byte
+		n, readErr := lr.raw.Read(tmp[:])
+		if n > 0 {
+			lr.buf = append(lr.buf, tmp[:n]...)
+			if idx := bytes.IndexByte(lr.buf, '\n'); idx >= 0 {
+				line := string(lr.buf[:idx+1])
+				lr.buf = lr.buf[idx+1:]
+				return line, true, nil
+			}
+		}
+		if readErr != nil {
+			if os.IsTimeout(readErr) {
+				continue
+			}
+			if errors.Is(readErr, io.EOF) {
+				if len(lr.buf) > 0 {
+					line := string(lr.buf)
+					lr.buf = nil
+					return line, true, nil
+				}
+				return "", true, io.EOF
+			}
+			return "", true, readErr
+		}
+	}
+}
+
+func (lr *lineReader) readLineFallback(ctx context.Context) (string, error) {
+	if lr.br == nil {
+		lr.br = bufio.NewReader(lr.raw)
+	}
+	type result struct {
+		line string
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		line, err := lr.br.ReadString('\n')
+		ch <- result{line: line, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		// Actively unblock the reader goroutine when platform cancellation or owned Closer is available.
+		unblocked := false
+		if lr.file != nil && cancelPendingFileRead(lr.file) {
+			unblocked = true
+		} else if lr.closeOnCancel {
+			if c, ok := lr.raw.(io.Closer); ok {
+				_ = c.Close()
+				unblocked = true
+			}
+		}
+		if unblocked {
+			<-ch
+		}
+		return "", ctx.Err()
+	case res := <-ch:
+		if res.err != nil {
+			if errors.Is(res.err, io.EOF) && len(res.line) > 0 {
+				return res.line, nil
+			}
+			return "", res.err
+		}
+		return res.line, nil
+	}
+}
+
+func promptDefault(ctx context.Context, reader *lineReader, stderr io.Writer, label, def string) (string, error) {
 	if def != "" {
 		fmt.Fprintf(stderr, "%s [%s]: ", label, def)
 	} else {
 		fmt.Fprintf(stderr, "%s: ", label)
 	}
-	line, _ := reader.ReadString('\n')
+	line, err := reader.readLine(ctx)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return "", fmt.Errorf("input aborted (EOF) while reading %s", label)
+		}
+		return "", err
+	}
 	line = strings.TrimSpace(line)
 	if line == "" {
-		return def
+		return def, nil
 	}
-	return line
+	return line, nil
 }
 
-func promptRequired(reader *bufio.Reader, stderr io.Writer, label string) string {
+func promptRequired(ctx context.Context, reader *lineReader, stderr io.Writer, label string) (string, error) {
 	for {
 		fmt.Fprintf(stderr, "%s: ", label)
-		line, err := reader.ReadString('\n')
+		line, err := reader.readLine(ctx)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return "", fmt.Errorf("input aborted (EOF) while reading %s", label)
+			}
+			return "", err
+		}
 		line = strings.TrimSpace(line)
-		if line != "" || err != nil {
-			return line
+		if line != "" {
+			return line, nil
 		}
 	}
+}
+
+func sanitizeLogField(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			fmt.Fprintf(&b, "\\x%02x", r)
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 func nonEmpty(v, fallback string) string {
@@ -471,8 +743,8 @@ func nonEmpty(v, fallback string) string {
 	return fallback
 }
 
-func formatOptionalV6(v6 string, ipv4Only bool) string {
-	if ipv4Only || v6 == "" {
+func formatOptionalV6(v6 string) string {
+	if v6 == "" {
 		return ""
 	}
 	return ", " + v6

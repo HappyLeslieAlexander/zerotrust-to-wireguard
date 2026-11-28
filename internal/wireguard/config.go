@@ -1,6 +1,7 @@
 package wireguard
 
 import (
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -24,73 +25,37 @@ const (
 	DefaultKeepalive  = 25
 	DefaultAllowedAll = "0.0.0.0/0, ::/0"
 	DefaultAllowedV4  = "0.0.0.0/0"
+
+	consumerEngageHost = "engage.cloudflareclient.com"
 )
 
 var domainLabelRe = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
 
-// RenderOptions controls how the WireGuard .conf file is generated.
-type RenderOptions struct {
-	Endpoint        string // Optional override, e.g. 162.159.192.1:2408
-	DNS             string // Optional override; "none" omits DNS line
-	MTU             int    // Default 1280
-	AllowedIPs      string // Default "0.0.0.0/0, ::/0" (or "0.0.0.0/0" when IPv4Only)
-	Keepalive       int    // Default 25; <= 0 omits PersistentKeepalive
-	IPv4Only        bool
-	IncludeReserved bool // Default true: writes "Reserved = a, b, c" under [Peer]
-}
-
 // Config represents the validated WireGuard parameters ready for rendering.
 type Config struct {
-	DeviceID        string
-	DeviceName      string
-	AccountType     string
-	Organization    string
-	PrivateKey      string
-	AddressV4       string
-	AddressV6       string
-	PeerPublicKey   string
-	Endpoint        string
-	ClientIDBase64  string
-	Reserved        []byte
-	DNS             string
-	MTU             int
-	AllowedIPs      string
-	Keepalive       int
-	IPv4Only        bool
-	IncludeReserved bool
-}
-
-// ValidateRenderOptions validates user-supplied WireGuard rendering options before
-// performing network calls, preventing wasted device registrations on invalid CLI flags.
-func ValidateRenderOptions(opts RenderOptions) error {
-	if ep := strings.TrimSpace(opts.Endpoint); ep != "" {
-		if _, err := parseAndValidateEndpoint(ep, opts.IPv4Only); err != nil {
-			return fmt.Errorf("invalid --endpoint: %w", err)
-		}
-	}
-	if _, err := parseAndValidateDNS(opts.DNS, opts.IPv4Only, false); err != nil {
-		return fmt.Errorf("invalid --dns: %w", err)
-	}
-	if _, err := parseAndValidateAllowedIPs(opts.AllowedIPs, opts.IPv4Only, false); err != nil {
-		return fmt.Errorf("invalid --allowed-ips: %w", err)
-	}
-	if opts.MTU < 0 || opts.MTU > 65535 {
-		return fmt.Errorf("invalid --mtu %d: must be between 0 and 65535", opts.MTU)
-	}
-	if opts.Keepalive < 0 || opts.Keepalive > 65535 {
-		return fmt.Errorf("invalid --keepalive %d: must be between 0 and 65535", opts.Keepalive)
-	}
-	return nil
+	DeviceID       string
+	DeviceName     string
+	AccountType    string
+	Organization   string
+	PrivateKey     string
+	AddressV4      string
+	AddressV6      string
+	PeerPublicKey  string
+	Endpoint       string
+	EndpointV6     string
+	ClientIDBase64 string
+	Reserved       []byte
+	DNS            string
+	MTU            int
+	AllowedIPs     string
+	Keepalive      int
 }
 
 // Extract validates and builds a WireGuard Config from a Cloudflare WARP registration response
 // and local private key. All fields are strictly validated to prevent config-injection attacks.
-func Extract(resp *warp.RegistrationResponse, privateKey string, opts RenderOptions) (*Config, error) {
+func Extract(resp *warp.RegistrationResponse, privateKey string) (*Config, error) {
 	if resp == nil {
 		return nil, errors.New("registration response is nil")
-	}
-	if err := ValidateRenderOptions(opts); err != nil {
-		return nil, err
 	}
 
 	privKey, err := validateWireGuardKey("private key", privateKey)
@@ -135,18 +100,9 @@ func Extract(resp *warp.RegistrationResponse, privateKey string, opts RenderOpti
 		v6Str = v6Addr.String()
 	}
 
-	rawPeerPub, rawEndpoint := pickPeer(resp)
-	peerPub, err := validateWireGuardKey("peer public key", rawPeerPub)
+	peerPub, endpoint, endpointV6, err := selectValidPeer(resp)
 	if err != nil {
 		return nil, err
-	}
-
-	if ep := strings.TrimSpace(opts.Endpoint); ep != "" {
-		rawEndpoint = ep
-	}
-	endpoint, err := parseAndValidateEndpoint(rawEndpoint, opts.IPv4Only)
-	if err != nil {
-		return nil, fmt.Errorf("invalid endpoint %q: %w", rawEndpoint, err)
 	}
 
 	// Cloudflare Zero Trust requires a 3-byte client_id (Reserved). Reject missing or malformed values.
@@ -165,50 +121,41 @@ func Extract(resp *warp.RegistrationResponse, privateKey string, opts RenderOpti
 		return nil, fmt.Errorf("invalid config.client_id %q: decoded to %d bytes, want 3 bytes", cid, len(reserved))
 	}
 
-	hasV6 := !opts.IPv4Only && v6Str != ""
-	dns, err := parseAndValidateDNS(opts.DNS, opts.IPv4Only, hasV6)
-	if err != nil {
-		return nil, err
-	}
-
-	mtu := opts.MTU
-	if mtu <= 0 {
-		mtu = DefaultMTU
-	}
-
-	allowed, err := parseAndValidateAllowedIPs(opts.AllowedIPs, opts.IPv4Only, hasV6)
-	if err != nil {
-		return nil, err
+	dns := DefaultDNSV4
+	allowed := DefaultAllowedV4
+	if v6Str != "" {
+		dns = DefaultDNSDual
+		allowed = DefaultAllowedAll
 	}
 
 	return &Config{
-		DeviceID:        strings.TrimSpace(resp.ID),
-		DeviceName:      strings.TrimSpace(resp.Name),
-		AccountType:     strings.TrimSpace(resp.Account.AccountType),
-		Organization:    strings.TrimSpace(resp.Account.Organization),
-		PrivateKey:      privKey,
-		AddressV4:       v4Addr.String(),
-		AddressV6:       v6Str,
-		PeerPublicKey:   peerPub,
-		Endpoint:        endpoint,
-		ClientIDBase64:  cid,
-		Reserved:        reserved,
-		DNS:             dns,
-		MTU:             mtu,
-		AllowedIPs:      allowed,
-		Keepalive:       opts.Keepalive,
-		IPv4Only:        opts.IPv4Only,
-		IncludeReserved: opts.IncludeReserved,
+		DeviceID:       strings.TrimSpace(resp.ID),
+		DeviceName:     strings.TrimSpace(resp.Name),
+		AccountType:    strings.TrimSpace(resp.Account.AccountType),
+		Organization:   strings.TrimSpace(resp.Account.Organization),
+		PrivateKey:     privKey,
+		AddressV4:      v4Addr.String(),
+		AddressV6:      v6Str,
+		PeerPublicKey:  peerPub,
+		Endpoint:       endpoint,
+		EndpointV6:     endpointV6,
+		ClientIDBase64: cid,
+		Reserved:       reserved,
+		DNS:            dns,
+		MTU:            DefaultMTU,
+		AllowedIPs:     allowed,
+		Keepalive:      DefaultKeepalive,
 	}, nil
 }
 
-// ReservedCSV formats Reserved bytes as "a, b, c".
+// ReservedCSV formats Reserved bytes as "a,b,c" (without spaces) for maximum
+// compatibility with WireGuard clients such as Shadowrocket.
 func (c *Config) ReservedCSV() string {
 	parts := make([]string, len(c.Reserved))
 	for i, b := range c.Reserved {
 		parts[i] = strconv.Itoa(int(b))
 	}
-	return strings.Join(parts, ", ")
+	return strings.Join(parts, ",")
 }
 
 // Render formats the configuration as a WireGuard .conf INI document.
@@ -232,7 +179,7 @@ func (c *Config) Render() string {
 	fmt.Fprintf(&b, "PrivateKey = %s\n", c.PrivateKey)
 
 	addr := c.AddressV4 + "/32"
-	if !c.IPv4Only && c.AddressV6 != "" {
+	if c.AddressV6 != "" {
 		addr += ", " + c.AddressV6 + "/128"
 	}
 	fmt.Fprintf(&b, "Address = %s\n", addr)
@@ -248,25 +195,27 @@ func (c *Config) Render() string {
 	fmt.Fprintf(&b, "PublicKey = %s\n", c.PeerPublicKey)
 	fmt.Fprintf(&b, "AllowedIPs = %s\n", c.AllowedIPs)
 	fmt.Fprintf(&b, "Endpoint = %s\n", c.Endpoint)
+	if c.EndpointV6 != "" {
+		fmt.Fprintf(&b, "# Endpoint = %s\n", c.EndpointV6)
+	}
 	if c.Keepalive > 0 {
 		fmt.Fprintf(&b, "PersistentKeepalive = %d\n", c.Keepalive)
 	}
 	if len(c.Reserved) > 0 {
-		if c.IncludeReserved {
-			fmt.Fprintf(&b, "Reserved = %s\n", c.ReservedCSV())
-		} else {
-			fmt.Fprintf(&b, "# Reserved = %s\n", c.ReservedCSV())
-		}
+		fmt.Fprintf(&b, "Reserved = %s\n", c.ReservedCSV())
 	}
 
 	return b.String()
 }
 
-// WriteFile writes the rendered WireGuard config with guaranteed 0600 permissions.
-//   - When overwrite is false, uses O_CREATE|O_EXCL atomically to avoid TOCTOU races.
-//   - When overwrite is true, writes a fresh 0600 temporary file in the same directory
-//     and atomically replaces the destination via os.Rename so pre-existing loose modes
-//     (e.g. 0644) can never persist.
+// WriteFile writes the rendered WireGuard config with guaranteed 0600 permissions on Unix.
+//   - On Unix, both overwrite=false and overwrite=true write to a 0600 temporary file in the
+//     same directory first so concurrent readers never observe an empty or partial file:
+//     overwrite=false publishes atomically without replacing via hard link (falling back to
+//     O_CREATE|O_EXCL only on filesystems without hard-link support), and overwrite=true
+//     replaces atomically via os.Rename.
+//   - On Windows, overwrite=false uses O_CREATE|O_EXCL and overwrite=true writes a temp file
+//     and renames it.
 func WriteFile(path, content string, overwrite bool) error {
 	dir := filepath.Dir(path)
 	if dir != "" && dir != "." {
@@ -275,7 +224,36 @@ func WriteFile(path, content string, overwrite bool) error {
 		}
 	}
 
+	tmpDir := dir
+	if tmpDir == "" {
+		tmpDir = "."
+	}
+
 	if !overwrite {
+		// Try atomic temp-file + exclusive hard-link publish on Unix first.
+		if runtime.GOOS != "windows" {
+			tmp, err := os.CreateTemp(tmpDir, ".zerotrust-wg-*.tmp")
+			if err != nil {
+				return fmt.Errorf("create temporary config file in %q: %w", tmpDir, err)
+			}
+			tmpPath := tmp.Name()
+			if err := writeAndFinalize(tmp, content); err != nil {
+				_ = os.Remove(tmpPath)
+				return fmt.Errorf("write temporary config file: %w", err)
+			}
+			handled, linkErr := publishExclusive(tmpPath, path)
+			_ = os.Remove(tmpPath)
+			if handled {
+				if linkErr == nil {
+					return nil
+				}
+				if errors.Is(linkErr, os.ErrExist) {
+					return fmt.Errorf("output file %q already exists (use --force to overwrite)", path)
+				}
+				return fmt.Errorf("create config file %q: %w", path, linkErr)
+			}
+		}
+
 		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			if errors.Is(err, os.ErrExist) {
@@ -290,10 +268,6 @@ func WriteFile(path, content string, overwrite bool) error {
 		return nil
 	}
 
-	tmpDir := dir
-	if tmpDir == "" {
-		tmpDir = "."
-	}
 	tmp, err := os.CreateTemp(tmpDir, ".zerotrust-wg-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temporary config file in %q: %w", tmpDir, err)
@@ -336,7 +310,25 @@ func writeAndFinalize(f *os.File, content string) error {
 	return f.Close()
 }
 
-// SafeFilename converts a hostname/device ID into a safe .conf filename.
+const maxSafeFilenameBaseLen = 100
+
+func isWindowsReservedStem(stem string) bool {
+	upper := strings.ToUpper(stem)
+	switch upper {
+	case "CON", "PRN", "AUX", "NUL":
+		return true
+	}
+	if len(upper) == 4 && (strings.HasPrefix(upper, "COM") || strings.HasPrefix(upper, "LPT")) {
+		d := upper[3]
+		if d >= '0' && d <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+// SafeFilename converts a hostname/device ID into a safe, length-bounded .conf filename
+// that avoids Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9).
 func SafeFilename(name, fallbackID string) string {
 	base := strings.TrimSpace(name)
 	if base == "" {
@@ -355,8 +347,18 @@ func SafeFilename(name, fallbackID string) string {
 		}
 	}
 	clean := strings.Trim(b.String(), ".-")
+	if len(clean) > maxSafeFilenameBaseLen {
+		clean = strings.TrimRight(clean[:maxSafeFilenameBaseLen], ".-")
+	}
 	if clean == "" {
 		clean = "warp-zerotrust"
+	}
+	firstSeg := clean
+	if idx := strings.IndexByte(firstSeg, '.'); idx >= 0 {
+		firstSeg = firstSeg[:idx]
+	}
+	if isWindowsReservedStem(firstSeg) {
+		clean = "warp-" + clean
 	}
 	return clean + ".conf"
 }
@@ -388,6 +390,10 @@ func validateWireGuardKey(field, raw string) (string, error) {
 	if len(decoded) != 32 {
 		return "", fmt.Errorf("invalid %s length: got %d bytes, want 32", field, len(decoded))
 	}
+	var zero [32]byte
+	if bytes.Equal(decoded, zero[:]) {
+		return "", fmt.Errorf("invalid %s: all-zero key is not allowed", field)
+	}
 	return trimmed, nil
 }
 
@@ -404,7 +410,7 @@ func isValidHostname(host string) bool {
 	return true
 }
 
-func parseAndValidateEndpoint(raw string, ipv4Only bool) (string, error) {
+func parseAndValidateEndpoint(raw string) (string, error) {
 	if err := rejectControlChars("endpoint", raw); err != nil {
 		return "", err
 	}
@@ -423,9 +429,6 @@ func parseAndValidateEndpoint(raw string, ipv4Only bool) (string, error) {
 		if addr.Is4In6() {
 			addr = addr.Unmap()
 		}
-		if ipv4Only && !addr.Is4() {
-			return "", fmt.Errorf("IPv6 endpoint %q conflicts with --ipv4-only", raw)
-		}
 		return net.JoinHostPort(addr.String(), strconv.Itoa(port)), nil
 	}
 	if !isValidHostname(host) {
@@ -434,92 +437,10 @@ func parseAndValidateEndpoint(raw string, ipv4Only bool) (string, error) {
 	return net.JoinHostPort(host, strconv.Itoa(port)), nil
 }
 
-func parseAndValidateDNS(raw string, ipv4Only, hasV6 bool) (string, error) {
-	if err := rejectControlChars("dns", raw); err != nil {
-		return "", err
-	}
-	trimmed := strings.TrimSpace(raw)
-	switch strings.ToLower(trimmed) {
-	case "":
-		if ipv4Only || !hasV6 {
-			return DefaultDNSV4, nil
-		}
-		return DefaultDNSDual, nil
-	case "none", "off", "false":
-		return "", nil
-	}
-
-	items := strings.Split(trimmed, ",")
-	normalized := make([]string, 0, len(items))
-	for _, item := range items {
-		tok := strings.TrimSpace(item)
-		if tok == "" {
-			return "", fmt.Errorf("empty entry in DNS list %q", raw)
-		}
-		if addr, err := netip.ParseAddr(tok); err == nil {
-			if addr.Zone() != "" {
-				return "", fmt.Errorf("DNS entry %q must not contain an IPv6 zone identifier", tok)
-			}
-			if addr.Is4In6() {
-				addr = addr.Unmap()
-			}
-			if ipv4Only && !addr.Is4() {
-				return "", fmt.Errorf("IPv6 DNS server %q conflicts with --ipv4-only", tok)
-			}
-			normalized = append(normalized, addr.String())
-			continue
-		}
-		if isValidHostname(tok) {
-			normalized = append(normalized, tok)
-			continue
-		}
-		return "", fmt.Errorf("invalid DNS entry %q (expected IP address or domain name)", tok)
-	}
-	return strings.Join(normalized, ", "), nil
-}
-
-func parseAndValidateAllowedIPs(raw string, ipv4Only, hasV6 bool) (string, error) {
-	if err := rejectControlChars("allowed-ips", raw); err != nil {
-		return "", err
-	}
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		if ipv4Only || !hasV6 {
-			return DefaultAllowedV4, nil
-		}
-		return DefaultAllowedAll, nil
-	}
-
-	items := strings.Split(trimmed, ",")
-	normalized := make([]string, 0, len(items))
-	for _, item := range items {
-		tok := strings.TrimSpace(item)
-		if tok == "" {
-			return "", fmt.Errorf("empty entry in AllowedIPs list %q", raw)
-		}
-		prefix, err := netip.ParsePrefix(tok)
-		if err != nil {
-			return "", fmt.Errorf("invalid CIDR %q in AllowedIPs: %w", tok, err)
-		}
-		if prefix.Addr().Is4In6() {
-			if prefix.Bits() >= 96 {
-				prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
-			} else if ipv4Only {
-				return "", fmt.Errorf("IPv4-mapped IPv6 CIDR %q cannot be represented as an equivalent IPv4 prefix", tok)
-			}
-		}
-		if ipv4Only && !prefix.Addr().Is4() {
-			return "", fmt.Errorf("IPv6 CIDR %q in AllowedIPs conflicts with --ipv4-only", tok)
-		}
-		normalized = append(normalized, prefix.String())
-	}
-	return strings.Join(normalized, ", "), nil
-}
-
 func pickAddresses(resp *warp.RegistrationResponse) (string, string) {
 	v4 := strings.TrimSpace(resp.Config.Interface.Addresses.V4)
 	v6 := strings.TrimSpace(resp.Config.Interface.Addresses.V6)
-	if v4 == "" {
+	if v4 == "" || v6 == "" {
 		for _, a := range resp.Addresses {
 			if v4 == "" {
 				v4 = strings.TrimSpace(a.V4)
@@ -532,47 +453,143 @@ func pickAddresses(resp *warp.RegistrationResponse) (string, string) {
 	return v4, v6
 }
 
-func pickPeer(resp *warp.RegistrationResponse) (string, string) {
+func hasEndpointData(ep warp.EndpointInfo) bool {
+	return strings.TrimSpace(ep.V4) != "" ||
+		strings.TrimSpace(ep.V6) != "" ||
+		strings.TrimSpace(ep.Host) != ""
+}
+
+// selectValidPeer validates each peer's public key and endpoint as a unit and returns the
+// first fully valid candidate. If no complete peer is valid, it falls back to a peer with a
+// valid public key and empty endpoint (using DefaultEndpoint), or to the cohesive default
+// pair when no peer provided a public key. If candidates were present but all failed
+// validation, the first validation error is returned.
+func selectValidPeer(resp *warp.RegistrationResponse) (string, string, string, error) {
 	peers := resp.Config.Peers
 	if len(peers) == 0 {
 		peers = resp.Peers
 	}
-	for _, p := range peers {
-		pub := strings.TrimSpace(p.PublicKey)
-		if pub == "" {
-			pub = warp.DefaultPeerPublicKey
-		}
-		ep := pickEndpoint(p.Endpoint)
-		return pub, ep
+	if len(peers) == 0 {
+		return warp.DefaultPeerPublicKey, warp.DefaultEndpoint, "", nil
 	}
-	return warp.DefaultPeerPublicKey, warp.DefaultEndpoint
+
+	var firstErr error
+	recordErr := func(err error) {
+		if firstErr == nil && err != nil {
+			firstErr = err
+		}
+	}
+
+	// Pass 1: select the first peer with a valid public key AND valid endpoint(s).
+	for _, p := range peers {
+		if strings.TrimSpace(p.PublicKey) == "" || !hasEndpointData(p.Endpoint) {
+			continue
+		}
+		pub, err := validateWireGuardKey("peer public key", p.PublicKey)
+		if err != nil {
+			recordErr(err)
+			continue
+		}
+		rawEp := pickEndpoint(p.Endpoint)
+		ep, err := parseAndValidateEndpoint(rawEp)
+		if err != nil {
+			recordErr(fmt.Errorf("invalid endpoint %q: %w", rawEp, err))
+			continue
+		}
+		var epV6 string
+		if rawV6 := pickEndpointV6(p.Endpoint); rawV6 != "" {
+			parsedV6, err := parseAndValidateEndpoint(rawV6)
+			if err != nil {
+				recordErr(fmt.Errorf("invalid IPv6 endpoint %q: %w", rawV6, err))
+				continue
+			}
+			if parsedV6 != ep && strings.HasPrefix(parsedV6, "[") {
+				epV6 = parsedV6
+			}
+		}
+		return pub, ep, epV6, nil
+	}
+
+	// Pass 2: select a peer with a valid public key and empty endpoint (paired with DefaultEndpoint).
+	for _, p := range peers {
+		if strings.TrimSpace(p.PublicKey) == "" || hasEndpointData(p.Endpoint) {
+			continue
+		}
+		pub, err := validateWireGuardKey("peer public key", p.PublicKey)
+		if err != nil {
+			recordErr(err)
+			continue
+		}
+		return pub, warp.DefaultEndpoint, "", nil
+	}
+
+	if firstErr != nil {
+		return "", "", "", firstErr
+	}
+	return warp.DefaultPeerPublicKey, warp.DefaultEndpoint, "", nil
 }
 
+// pickEndpoint selects the WireGuard peer endpoint returned by Cloudflare.
+// It prefers the concrete Zero Trust ingress IP in ep.V4 (162.159.193.0/24) over ep.Host,
+// because ep.Host ("engage.cloudflareclient.com:2408") resolves in DNS to consumer WARP
+// (162.159.192.1) and only the official Cloudflare One Client overrides that DNS result.
+// If both V4 and V6 are absent and Host is engage.cloudflareclient.com, it replaces the host
+// with the Zero Trust default ingress IP while preserving any valid port; other explicit
+// custom hostnames are preserved as-is.
 func pickEndpoint(ep warp.EndpointInfo) string {
-	host := strings.TrimSpace(ep.Host)
-	if host != "" && !strings.HasSuffix(host, ":0") {
-		if _, _, err := net.SplitHostPort(host); err == nil {
-			return host
-		}
-		return net.JoinHostPort(host, "2408")
-	}
-	v4 := strings.TrimSpace(ep.V4)
-	if v4 != "" {
+	if v4 := strings.TrimSpace(ep.V4); v4 != "" {
 		h, port, err := net.SplitHostPort(v4)
 		if err == nil {
 			if port == "0" || port == "" {
-				port = pickPort(ep.Ports)
+				port = pickPort(ep.Ports, ep.Host)
 			}
 			return net.JoinHostPort(h, port)
 		}
-		return net.JoinHostPort(v4, pickPort(ep.Ports))
+		return net.JoinHostPort(v4, pickPort(ep.Ports, ep.Host))
 	}
-	return warp.DefaultEndpoint
+	if v6 := pickEndpointV6(ep); v6 != "" {
+		return v6
+	}
+	defaultHost, _, _ := net.SplitHostPort(warp.DefaultEndpoint)
+	if host := strings.TrimSpace(ep.Host); host != "" {
+		h, port, err := net.SplitHostPort(host)
+		if err != nil {
+			h = host
+			port = pickPort(ep.Ports, "")
+		} else if port == "0" || port == "" {
+			port = pickPort(ep.Ports, "")
+		}
+		if strings.EqualFold(strings.TrimSuffix(h, "."), consumerEngageHost) {
+			return net.JoinHostPort(defaultHost, port)
+		}
+		return net.JoinHostPort(h, port)
+	}
+	return net.JoinHostPort(defaultHost, pickPort(ep.Ports, ""))
 }
 
-func pickPort(ports []int) string {
+func pickEndpointV6(ep warp.EndpointInfo) string {
+	v6 := strings.TrimSpace(ep.V6)
+	if v6 == "" {
+		return ""
+	}
+	if h, port, err := net.SplitHostPort(v6); err == nil {
+		if port == "0" || port == "" {
+			port = pickPort(ep.Ports, ep.Host)
+		}
+		return net.JoinHostPort(h, port)
+	}
+	h := strings.TrimPrefix(strings.TrimSuffix(v6, "]"), "[")
+	return net.JoinHostPort(h, pickPort(ep.Ports, ep.Host))
+}
+
+func pickPort(ports []int, hostFallback string) string {
 	for _, p := range ports {
-		if p > 0 {
+		if p >= 1 && p <= 65535 {
+			return strconv.Itoa(p)
+		}
+	}
+	if _, portStr, err := net.SplitHostPort(strings.TrimSpace(hostFallback)); err == nil {
+		if p, err := strconv.Atoi(portStr); err == nil && p >= 1 && p <= 65535 {
 			return strconv.Itoa(p)
 		}
 	}

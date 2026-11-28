@@ -80,11 +80,16 @@ func TestCleanTokenAndValidation(t *testing.T) {
 		t.Errorf("expected non-warp JWT to fail validation")
 	}
 
-	// Wrong issuer / non-HTTPS issuer
+	// Wrong issuer / non-HTTPS issuer / issuer with path, query, fragment, or control chars
+	const issSecret = "ISSUER_QUERY_SECRET_42"
 	for _, badIss := range []string{
 		"https://evil.example.com",
 		"http://acme.cloudflareaccess.com",
 		"https://a.b.cloudflareaccess.com",
+		"https://acme.cloudflareaccess.com/warp",
+		"https://acme.cloudflareaccess.com?token=" + issSecret,
+		"https://acme.cloudflareaccess.com#frag-" + issSecret,
+		"https://acme.cloudflareaccess.com\nforged",
 	} {
 		jwt := makeTestJWT(map[string]any{
 			"type": "app",
@@ -92,8 +97,11 @@ func TestCleanTokenAndValidation(t *testing.T) {
 			"iss":  badIss,
 			"exp":  now.Add(60 * time.Second).Unix(),
 		})
-		if _, err := ValidateEnrollmentJWT(jwt, "", now); err == nil {
+		_, err := ValidateEnrollmentJWT(jwt, "", now)
+		if err == nil {
 			t.Errorf("expected bad issuer %q to fail validation", badIss)
+		} else if strings.Contains(err.Error(), issSecret) {
+			t.Errorf("ValidateEnrollmentJWT leaked issuer secret in error: %v", err)
 		}
 	}
 }
@@ -130,6 +138,23 @@ func TestValidateOrgName(t *testing.T) {
 	for _, in := range invalid {
 		if got, err := ValidateOrgName(in); err == nil {
 			t.Errorf("ValidateOrgName(%q) unexpectedly succeeded with %q", in, got)
+		}
+	}
+
+	// Verify credential/token payloads in invalid org URLs are never echoed in error text.
+	const orgSecret = "SECRET_ORG_CRED_9988"
+	for _, secretInput := range []string{
+		"https://user:" + orgSecret + "@myteam.cloudflareaccess.com/warp",
+		"https://myteam.cloudflareaccess.com/warp?token=" + orgSecret,
+		"https://myteam.cloudflareaccess.com:badport/" + orgSecret,
+		"myteam/" + orgSecret,
+	} {
+		_, err := ValidateOrgName(secretInput)
+		if err == nil {
+			t.Fatalf("expected error for %q", secretInput)
+		}
+		if strings.Contains(err.Error(), orgSecret) {
+			t.Fatalf("ValidateOrgName leaked secret in error: %v", err)
 		}
 	}
 }
@@ -467,5 +492,91 @@ func TestOTPSessionRedirectChainSharesTotalTimeoutBudget(t *testing.T) {
 	_, err = sess.Start(callerCtx)
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("expected caller context timeout error, got %v", err)
+	}
+}
+
+func TestOTPSessionMultiFormCustomFieldNamesAndLoginPathInQuery(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	expectedJWT := makeTestJWT(map[string]any{
+		"type":  "app",
+		"warp":  true,
+		"email": "bob@example.com",
+		"iss":   "https://demo.cloudflareaccess.com",
+		"exp":   now.Add(60 * time.Second).Unix(),
+	})
+
+	var gotEmailKeyVal, gotPinKeyVal string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/warp":
+			// First form is SSO distractor; second form has the actual email input with custom name="user_email".
+			fmt.Fprint(w, `<html><body>
+				<form method="POST" action="/sso"><input name="provider" value="okta"></form>
+				<form method="POST" action="/otp-email"><input type="hidden" name="csrf" value="c1"><input type="email" name="user_email"></form>
+			</body></html>`)
+		case "/otp-email":
+			_ = r.ParseForm()
+			gotEmailKeyVal = r.FormValue("user_email") + "|" + r.FormValue("csrf")
+			// First form has id="code" WITHOUT name (not submittable); second form has id="code" name="pin".
+			fmt.Fprint(w, `<html><body>
+				<form method="POST" action="/wrong-cb"><input id="code"></form>
+				<form method="POST" action="/real-cb"><input type="hidden" name="nonce" value="n9"><input id="code" name="pin"></form>
+			</body></html>`)
+		case "/real-cb":
+			_ = r.ParseForm()
+			gotPinKeyVal = r.FormValue("pin") + "|" + r.FormValue("nonce")
+			// Redirect to a success path whose QUERY contains "/cdn-cgi/access/login" (must NOT false-positive as login failure!).
+			http.Redirect(w, r, "/warp/done?from=/cdn-cgi/access/login", http.StatusFound)
+		case "/warp/done":
+			fmt.Fprintf(w, `<html><title>Success</title><body><a href="com.cloudflare.warp://demo.cloudflareaccess.com/auth?token=%s">Open</a></body></html>`, expectedJWT)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	sess, err := NewOTPSession("demo", nil)
+	if err != nil {
+		t.Fatalf("NewOTPSession: %v", err)
+	}
+	sess.BaseURL = srv.URL
+	sess.AllowInsecureHTTP = true
+	sess.Now = func() time.Time { return now }
+
+	if _, err := sess.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := sess.SubmitEmail(context.Background(), "bob@example.com"); err != nil {
+		t.Fatalf("SubmitEmail: %v", err)
+	}
+	if gotEmailKeyVal != "bob@example.com|c1" {
+		t.Fatalf("unexpected email form payload: %q", gotEmailKeyVal)
+	}
+	tok, _, err := sess.SubmitCode(context.Background(), "777888")
+	if err != nil {
+		t.Fatalf("SubmitCode failed despite valid success path with login substring in query: %v", err)
+	}
+	if gotPinKeyVal != "777888|n9" {
+		t.Fatalf("unexpected code form payload: %q", gotPinKeyVal)
+	}
+	if tok != expectedJWT {
+		t.Fatalf("token mismatch")
+	}
+}
+
+func TestOTPSessionRejectsOversizedResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(strings.Repeat("A", maxResponseBytes+10)))
+	}))
+	defer srv.Close()
+
+	sess, _ := NewOTPSession("demo", nil)
+	sess.BaseURL = srv.URL
+	sess.AllowInsecureHTTP = true
+
+	_, err := sess.Start(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "exceeded maximum allowed size") {
+		t.Fatalf("expected oversized response error, got %v", err)
 	}
 }

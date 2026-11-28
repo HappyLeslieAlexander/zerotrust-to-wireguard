@@ -2,6 +2,8 @@ package warp
 
 import (
 	"context"
+	"crypto/ecdh"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -32,30 +34,75 @@ func TestValidateAPIBaseRequiresHTTPS(t *testing.T) {
 	if _, err := ValidateAPIBase("https://user:pass@api.cloudflareclient.com", false); err == nil {
 		t.Fatalf("expected API base with credentials to fail")
 	}
+	const apiSecret = "API_BASE_SECRET_CRED_777"
+	for _, bad := range []string{
+		"https://user:" + apiSecret + "@api.cloudflareclient.com",
+		"https://api.cloudflareclient.com?token=" + apiSecret,
+		"http://api.cloudflareclient.com/" + apiSecret,
+		"https://api.cloudflareclient.com:badport/" + apiSecret,
+	} {
+		_, err := ValidateAPIBase(bad, false)
+		if err == nil {
+			t.Fatalf("expected ValidateAPIBase(%q) to fail", bad)
+		}
+		if strings.Contains(err.Error(), apiSecret) {
+			t.Fatalf("ValidateAPIBase leaked secret in error: %v", err)
+		}
+	}
 }
 
-func TestGenerateAndReuseKeyPair(t *testing.T) {
-	kp, err := GenerateKeyPair()
-	if err != nil {
-		t.Fatalf("GenerateKeyPair: %v", err)
-	}
-	if len(kp.PrivateKey) != 44 || len(kp.PublicKey) != 44 {
-		t.Fatalf("unexpected key lengths: priv=%d pub=%d", len(kp.PrivateKey), len(kp.PublicKey))
+func TestGenerateKeyPairClampedAndConsistent(t *testing.T) {
+	for i := 0; i < 16; i++ {
+		kp, err := GenerateKeyPair()
+		if err != nil {
+			t.Fatalf("GenerateKeyPair: %v", err)
+		}
+		if len(kp.PrivateKey) != 44 || len(kp.PublicKey) != 44 {
+			t.Fatalf("unexpected key lengths: priv=%d pub=%d", len(kp.PrivateKey), len(kp.PublicKey))
+		}
+		raw, err := base64.StdEncoding.DecodeString(kp.PrivateKey)
+		if err != nil || len(raw) != 32 {
+			t.Fatalf("decode generated private key: len=%d err=%v", len(raw), err)
+		}
+		if raw[0]&7 != 0 || raw[31]&128 != 0 || raw[31]&64 != 64 {
+			t.Fatalf("generated private key is not WireGuard-clamped: raw[0]=0x%02x raw[31]=0x%02x", raw[0], raw[31])
+		}
+
+		priv, err := ecdh.X25519().NewPrivateKey(raw)
+		if err != nil {
+			t.Fatalf("NewPrivateKey: %v", err)
+		}
+		derivedPub := base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes())
+		if derivedPub != kp.PublicKey {
+			t.Fatalf("derived public key mismatch: got %q, want %q", derivedPub, kp.PublicKey)
+		}
+
+		reused, err := KeyPairFromPrivateKey(kp.PrivateKey)
+		if err != nil {
+			t.Fatalf("KeyPairFromPrivateKey: %v", err)
+		}
+		if reused.PrivateKey != kp.PrivateKey || reused.PublicKey != kp.PublicKey {
+			t.Fatalf("reused keypair mismatch: got %+v, want %+v", reused, kp)
+		}
 	}
 
-	reused, err := KeyPairFromPrivateKey(kp.PrivateKey)
-	if err != nil {
-		t.Fatalf("KeyPairFromPrivateKey: %v", err)
-	}
-	if reused.PublicKey != kp.PublicKey {
-		t.Fatalf("derived public key mismatch: got %q, want %q", reused.PublicKey, kp.PublicKey)
-	}
-
-	if _, err := KeyPairFromPrivateKey("not-valid-base64!!!"); err == nil {
-		t.Fatalf("expected invalid base64 to fail")
-	}
-	if _, err := KeyPairFromPrivateKey("AAAA"); err == nil {
-		t.Fatalf("expected short key to fail")
+	const secretSentinel = "SECRET_BAD_PRIVATE_KEY_999"
+	for name, bad := range map[string]string{
+		"empty":               "   ",
+		"invalid base64":      secretSentinel + "!!!",
+		"embedded whitespace": "AAAA AAAA",
+		"wrong length":        "AAAA",
+		"all-zero 32 bytes":   "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := KeyPairFromPrivateKey(bad)
+			if err == nil {
+				t.Fatalf("expected KeyPairFromPrivateKey(%s) to fail", name)
+			}
+			if strings.Contains(err.Error(), secretSentinel) {
+				t.Fatalf("KeyPairFromPrivateKey leaked input secret: %v", err)
+			}
+		})
 	}
 }
 
@@ -923,4 +970,249 @@ func TestRegisterWireGuardUnwrapsV4ResultEnvelope(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestRegisterWireGuardMissingDeviceTokenPreservesIDAndManualNotice(t *testing.T) {
+	t.Run("known ID, no token, missing policy", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(RegistrationResponse{
+				ID:      "dev-notok-nopolicy",
+				Token:   "",
+				Name:    "box-1",
+				Account: AccountInfo{ID: "acct-1", AccountType: "team", Organization: "acme"},
+			})
+		}))
+		defer srv.Close()
+
+		cli := newTestClient(srv, profile.Default())
+		_, err := cli.RegisterWireGuard(context.Background(), RegisterOptions{
+			TeamToken:  "jwt-123",
+			PublicKey:  "pub-123",
+			DeviceName: "box-1",
+		})
+		if !errors.Is(err, ErrProtocolUnconfirmed) {
+			t.Fatalf("expected ErrProtocolUnconfirmed, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "dev-notok-nopolicy") || !strings.Contains(err.Error(), "manually") {
+			t.Fatalf("expected known device ID and manual check notice, got: %v", err)
+		}
+	})
+
+	t.Run("known ID, no token, hostname mismatch", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(RegistrationResponse{
+				ID:         "dev-notok-name",
+				Token:      "",
+				Name:       "wrong-name",
+				TunnelType: "wireguard",
+				Account:    AccountInfo{ID: "acct-1", AccountType: "team", Organization: "acme"},
+				Policy:     PolicyInfo{TunnelProtocol: "wireguard"},
+			})
+		}))
+		defer srv.Close()
+
+		cli := newTestClient(srv, profile.Default())
+		_, err := cli.RegisterWireGuard(context.Background(), RegisterOptions{
+			TeamToken:  "jwt-123",
+			PublicKey:  "pub-123",
+			DeviceName: "desired-name",
+		})
+		if !errors.Is(err, ErrDeviceNameUnconfirmed) {
+			t.Fatalf("expected ErrDeviceNameUnconfirmed, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "dev-notok-name") || !strings.Contains(err.Error(), "manually") {
+			t.Fatalf("expected known device ID and manual check notice, got: %v", err)
+		}
+	})
+
+	t.Run("known ID, no token, valid policy and name still rejected before reporting success", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(RegistrationResponse{
+				ID:         "dev-notok-complete",
+				Token:      "",
+				Name:       "box-ok",
+				TunnelType: "wireguard",
+				Account:    AccountInfo{ID: "acct-1", AccountType: "team", Organization: "acme"},
+				Policy:     PolicyInfo{TunnelProtocol: "wireguard"},
+			})
+		}))
+		defer srv.Close()
+
+		cli := newTestClient(srv, profile.Default())
+		_, err := cli.RegisterWireGuard(context.Background(), RegisterOptions{
+			TeamToken:  "jwt-123",
+			PublicKey:  "pub-123",
+			DeviceName: "box-ok",
+		})
+		if err == nil || !strings.Contains(err.Error(), "dev-notok-complete") || !strings.Contains(err.Error(), "manually") {
+			t.Fatalf("expected missing device token error with known ID and manual notice, got: %v", err)
+		}
+	})
+}
+
+func TestRegisterWireGuardRateLimitRetryAfterAndTokenExpiry(t *testing.T) {
+	t.Run("honors Retry-After seconds header when within token expiry", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.Header().Set("Retry-After", "17")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(RegistrationResponse{
+				ID:         "dev-retry-ok",
+				Token:      "tok-retry-ok",
+				Name:       "box",
+				TunnelType: "wireguard",
+				Account:    AccountInfo{ID: "acct-1", AccountType: "team", Organization: "acme"},
+				Policy:     PolicyInfo{TunnelProtocol: "wireguard"},
+			})
+		}))
+		defer srv.Close()
+
+		baseTime := time.Unix(1800000000, 0)
+		var slept []time.Duration
+		cli := newTestClient(srv, profile.Default())
+		cli.Now = func() time.Time { return baseTime }
+		cli.Sleep = func(_ context.Context, d time.Duration) error {
+			slept = append(slept, d)
+			return nil
+		}
+
+		resp, err := cli.RegisterWireGuard(context.Background(), RegisterOptions{
+			TeamToken:      "jwt-123",
+			TokenExpiresAt: baseTime.Add(60 * time.Second),
+			PublicKey:      "pub-123",
+			DeviceName:     "box",
+		})
+		if err != nil {
+			t.Fatalf("RegisterWireGuard: %v", err)
+		}
+		if resp.ID != "dev-retry-ok" {
+			t.Fatalf("resp.ID = %q, want dev-retry-ok", resp.ID)
+		}
+		if len(slept) != 1 || slept[0] != 17*time.Second {
+			t.Fatalf("slept = %v, want [17s]", slept)
+		}
+	})
+
+	t.Run("aborts immediately without sleeping when Retry-After exceeds token expiry", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		defer srv.Close()
+
+		baseTime := time.Unix(1800000000, 0)
+		var slept bool
+		cli := newTestClient(srv, profile.Default())
+		cli.Now = func() time.Time { return baseTime }
+		cli.Sleep = func(_ context.Context, d time.Duration) error {
+			slept = true
+			return nil
+		}
+
+		_, err := cli.RegisterWireGuard(context.Background(), RegisterOptions{
+			TeamToken:      "jwt-short",
+			TokenExpiresAt: baseTime.Add(15 * time.Second),
+			PublicKey:      "pub-123",
+		})
+		if err == nil || !strings.Contains(err.Error(), "re-authenticate") {
+			t.Fatalf("expected re-authenticate error on imminent token expiry, got: %v", err)
+		}
+		if slept || attempts.Load() != 1 {
+			t.Fatalf("expected no sleep and single attempt, slept=%v attempts=%d", slept, attempts.Load())
+		}
+	})
+
+	t.Run("parses HTTP-date Retry-After header", func(t *testing.T) {
+		baseTime := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+		dateHdr := baseTime.Add(23 * time.Second).Format(http.TimeFormat)
+		if got := parseRetryAfter(dateHdr, baseTime); got != 23*time.Second {
+			t.Fatalf("parseRetryAfter(HTTP-date) = %v, want 23s", got)
+		}
+	})
+
+	t.Run("HTTP 200 success=false with code 1015 preserves Retry-After for both retry wait and token expiry check", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Retry-After", "17")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"success":false,"errors":[{"code":1015,"message":"rate limited"}]}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(RegistrationResponse{
+				ID:         "dev-200-retry-ok",
+				Token:      "tok-200-retry-ok",
+				Name:       "box",
+				TunnelType: "wireguard",
+				Account:    AccountInfo{ID: "acct-1", AccountType: "team", Organization: "acme"},
+				Policy:     PolicyInfo{TunnelProtocol: "wireguard"},
+			})
+		}))
+		defer srv.Close()
+
+		baseTime := time.Unix(1800000000, 0)
+		var slept []time.Duration
+		cli := newTestClient(srv, profile.Default())
+		cli.Now = func() time.Time { return baseTime }
+		cli.Sleep = func(_ context.Context, d time.Duration) error {
+			slept = append(slept, d)
+			return nil
+		}
+
+		// Case 1: 60s token remaining -> waits exact 17s from Retry-After and succeeds.
+		resp, err := cli.RegisterWireGuard(context.Background(), RegisterOptions{
+			TeamToken:      "jwt-123",
+			TokenExpiresAt: baseTime.Add(60 * time.Second),
+			PublicKey:      "pub-123",
+			DeviceName:     "box",
+		})
+		if err != nil {
+			t.Fatalf("RegisterWireGuard (HTTP 200 1015 retry): %v", err)
+		}
+		if resp.ID != "dev-200-retry-ok" {
+			t.Fatalf("resp.ID = %q, want dev-200-retry-ok", resp.ID)
+		}
+		if len(slept) != 1 || slept[0] != 17*time.Second {
+			t.Fatalf("slept = %v, want [17s]", slept)
+		}
+
+		// Case 2: only 15s left on token -> must NOT sleep or retry because 17s Retry-After exceeds TTL.
+		attempts.Store(0)
+		slept = nil
+		_, err = cli.RegisterWireGuard(context.Background(), RegisterOptions{
+			TeamToken:      "jwt-short",
+			TokenExpiresAt: baseTime.Add(15 * time.Second),
+			PublicKey:      "pub-123",
+			DeviceName:     "box",
+		})
+		if err == nil || !strings.Contains(err.Error(), "re-authenticate") {
+			t.Fatalf("expected re-authenticate error when HTTP 200 Retry-After (17s) exceeds 15s TTL, got: %v", err)
+		}
+		if len(slept) != 0 || attempts.Load() != 1 {
+			t.Fatalf("expected no sleep and 1 attempt, slept=%v attempts=%d", slept, attempts.Load())
+		}
+	})
+}
+
+func TestRegisterWireGuardRejectsOversizedResponseWithDashboardHint(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"result":"` + strings.Repeat("x", maxAPIResponseBytes+10) + `"}`))
+	}))
+	defer srv.Close()
+
+	cli := newTestClient(srv, profile.Default())
+	_, err := cli.RegisterWireGuard(context.Background(), RegisterOptions{
+		TeamToken: "jwt-123",
+		PublicKey: "pub-123",
+	})
+	if err == nil || !strings.Contains(err.Error(), "exceeded maximum allowed size") || !strings.Contains(err.Error(), "dashboard") {
+		t.Fatalf("expected oversized response error with dashboard check hint, got: %v", err)
+	}
 }

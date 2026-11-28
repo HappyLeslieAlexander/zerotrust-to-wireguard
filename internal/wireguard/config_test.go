@@ -12,7 +12,7 @@ import (
 	"github.com/HappyLeslieAlexander/zerotrust-to-wireguard/internal/warp"
 )
 
-const testPrivKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" // 32 zero bytes base64
+const testPrivKey = "CAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJmY=" // non-zero clamped 32-byte key base64
 
 func sampleResp() *warp.RegistrationResponse {
 	return &warp.RegistrationResponse{
@@ -30,20 +30,18 @@ func sampleResp() *warp.RegistrationResponse {
 			Peers: []warp.PeerInfo{{
 				PublicKey: warp.DefaultPeerPublicKey,
 				Endpoint: warp.EndpointInfo{
-					Host: "engage.cloudflareclient.com:2408",
-					V4:   "162.159.192.1:0",
+					Host:  "engage.cloudflareclient.com:2408",
+					V4:    "162.159.193.1:0",
+					V6:    "[2606:4700:100::a29f:c101]:0",
+					Ports: []int{2408, 500, 1701, 4500},
 				},
 			}},
 		},
 	}
 }
 
-func TestExtractAndRenderWithReservedDefault(t *testing.T) {
-	cfg, err := Extract(sampleResp(), testPrivKey, RenderOptions{
-		MTU:             DefaultMTU,
-		Keepalive:       DefaultKeepalive,
-		IncludeReserved: true,
-	})
+func TestExtractAndRenderDualStackDefaults(t *testing.T) {
+	cfg, err := Extract(sampleResp(), testPrivKey)
 	if err != nil {
 		t.Fatalf("Extract: %v", err)
 	}
@@ -56,9 +54,9 @@ func TestExtractAndRenderWithReservedDefault(t *testing.T) {
 		"MTU = 1280",
 		"PublicKey = " + warp.DefaultPeerPublicKey,
 		"AllowedIPs = 0.0.0.0/0, ::/0",
-		"Endpoint = engage.cloudflareclient.com:2408",
+		"Endpoint = 162.159.193.1:2408\n# Endpoint = [2606:4700:100::a29f:c101]:2408\n",
 		"PersistentKeepalive = 25",
-		"\nReserved = 1, 2, 3\n",
+		"\nReserved = 1,2,3\n",
 	}
 	for _, w := range wants {
 		if !strings.Contains(out, w) {
@@ -67,46 +65,184 @@ func TestExtractAndRenderWithReservedDefault(t *testing.T) {
 	}
 }
 
-func TestExtractAndRenderCustomOptionsAndNoReserved(t *testing.T) {
-	cfg, err := Extract(sampleResp(), testPrivKey, RenderOptions{
-		Endpoint:        "162.159.192.5:2408",
-		DNS:             "none",
-		MTU:             1420,
-		AllowedIPs:      "10.0.0.0/8",
-		Keepalive:       0,
-		IPv4Only:        true,
-		IncludeReserved: false,
-	})
+func TestExtractWithoutIPv6Address(t *testing.T) {
+	r := sampleResp()
+	r.Config.Interface.Addresses.V6 = ""
+	cfg, err := Extract(r, testPrivKey)
 	if err != nil {
 		t.Fatalf("Extract: %v", err)
 	}
 
 	out := cfg.Render()
-	if !strings.Contains(out, "Address = 172.16.0.2/32\n") {
-		t.Errorf("expected IPv4-only Address, got:\n%s", out)
+	wants := []string{
+		"Address = 172.16.0.2/32\n",
+		"DNS = 162.159.36.1\n",
+		"AllowedIPs = 0.0.0.0/0\n",
+		"\nReserved = 1,2,3\n",
 	}
-	if strings.Contains(out, "\nDNS =") {
-		t.Errorf("expected DNS line to be omitted, got:\n%s", out)
+	for _, w := range wants {
+		if !strings.Contains(out, w) {
+			t.Errorf("rendered config missing %q\n--- got ---\n%s", w, out)
+		}
 	}
-	if strings.Contains(out, "PersistentKeepalive") {
-		t.Errorf("expected PersistentKeepalive to be omitted, got:\n%s", out)
-	}
-	if !strings.Contains(out, "Endpoint = 162.159.192.5:2408\n") {
-		t.Errorf("expected custom Endpoint, got:\n%s", out)
-	}
-	if !strings.Contains(out, "AllowedIPs = 10.0.0.0/8\n") {
-		t.Errorf("expected custom AllowedIPs, got:\n%s", out)
-	}
-	if strings.Contains(out, "\nReserved =") || !strings.Contains(out, "\n# Reserved = 1, 2, 3\n") {
-		t.Errorf("expected Reserved to be commented out when IncludeReserved=false, got:\n%s", out)
-	}
+}
+
+func TestPickEndpointPriority(t *testing.T) {
+	t.Run("prefers API endpoint.v4 over engage.cloudflareclient.com host", func(t *testing.T) {
+		r := sampleResp()
+		r.Config.Peers[0].Endpoint = warp.EndpointInfo{
+			V4:    "162.159.193.4:0",
+			Host:  "engage.cloudflareclient.com:2408",
+			Ports: []int{2408, 500, 1701, 4500},
+		}
+		cfg, err := Extract(r, testPrivKey)
+		if err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		if cfg.Endpoint != "162.159.193.4:2408" {
+			t.Fatalf("Endpoint = %q, want 162.159.193.4:2408", cfg.Endpoint)
+		}
+	})
+
+	t.Run("falls back to host port when ports list is empty", func(t *testing.T) {
+		r := sampleResp()
+		r.Config.Peers[0].Endpoint = warp.EndpointInfo{
+			V4:   "162.159.193.5:0",
+			Host: "engage.cloudflareclient.com:4500",
+		}
+		cfg, err := Extract(r, testPrivKey)
+		if err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		if cfg.Endpoint != "162.159.193.5:4500" {
+			t.Fatalf("Endpoint = %q, want 162.159.193.5:4500", cfg.Endpoint)
+		}
+	})
+
+	t.Run("preserves explicit non-zero port in endpoint.v4", func(t *testing.T) {
+		r := sampleResp()
+		r.Config.Peers[0].Endpoint = warp.EndpointInfo{
+			V4:    "162.159.193.6:500",
+			Host:  "engage.cloudflareclient.com:2408",
+			Ports: []int{2408},
+		}
+		cfg, err := Extract(r, testPrivKey)
+		if err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		if cfg.Endpoint != "162.159.193.6:500" {
+			t.Fatalf("Endpoint = %q, want 162.159.193.6:500", cfg.Endpoint)
+		}
+	})
+
+	t.Run("uses endpoint.v6 when v4 is empty without duplicate comment", func(t *testing.T) {
+		r := sampleResp()
+		r.Config.Peers[0].Endpoint = warp.EndpointInfo{
+			V6:    "[2606:4700:100::a29f:c101]:0",
+			Host:  "engage.cloudflareclient.com:2408",
+			Ports: []int{2408},
+		}
+		cfg, err := Extract(r, testPrivKey)
+		if err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		if cfg.Endpoint != "[2606:4700:100::a29f:c101]:2408" {
+			t.Fatalf("Endpoint = %q, want [2606:4700:100::a29f:c101]:2408", cfg.Endpoint)
+		}
+		if cfg.EndpointV6 != "" || strings.Contains(cfg.Render(), "# Endpoint =") {
+			t.Fatalf("expected no duplicate commented IPv6 endpoint when Endpoint is already IPv6, got:\n%s", cfg.Render())
+		}
+	})
+
+	t.Run("normalizes IPv4-mapped IPv6 endpoint", func(t *testing.T) {
+		r := sampleResp()
+		r.Config.Peers[0].Endpoint = warp.EndpointInfo{
+			V6:    "[::ffff:162.159.193.1]:2408",
+			Ports: []int{2408},
+		}
+		cfg, err := Extract(r, testPrivKey)
+		if err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		if cfg.Endpoint != "162.159.193.1:2408" {
+			t.Fatalf("Endpoint = %q, want 162.159.193.1:2408", cfg.Endpoint)
+		}
+	})
+
+	t.Run("replaces engage.cloudflareclient.com host-only fallback with Zero Trust default ingress while preserving port", func(t *testing.T) {
+		cases := []struct {
+			name string
+			ep   warp.EndpointInfo
+			want string
+		}{
+			{
+				name: "default port",
+				ep:   warp.EndpointInfo{Host: "engage.cloudflareclient.com:2408"},
+				want: "162.159.193.1:2408",
+			},
+			{
+				name: "non-default port with trailing dot and uppercase",
+				ep:   warp.EndpointInfo{Host: "ENGAGE.CLOUDFLARECLIENT.COM.:4500"},
+				want: "162.159.193.1:4500",
+			},
+			{
+				name: "bare host uses ports list",
+				ep:   warp.EndpointInfo{Host: "engage.cloudflareclient.com", Ports: []int{500, 2408}},
+				want: "162.159.193.1:500",
+			},
+			{
+				name: "zero port falls back to ports list",
+				ep:   warp.EndpointInfo{Host: "engage.cloudflareclient.com:0", Ports: []int{1701}},
+				want: "162.159.193.1:1701",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				r := sampleResp()
+				r.Config.Peers[0].Endpoint = tc.ep
+				cfg, err := Extract(r, testPrivKey)
+				if err != nil {
+					t.Fatalf("Extract: %v", err)
+				}
+				if cfg.Endpoint != tc.want {
+					t.Fatalf("Endpoint = %q, want %q", cfg.Endpoint, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("preserves custom non-engage hostname when v4 and v6 are empty", func(t *testing.T) {
+		r := sampleResp()
+		r.Config.Peers[0].Endpoint = warp.EndpointInfo{
+			Host: "zt-custom.example.com:4500",
+		}
+		cfg, err := Extract(r, testPrivKey)
+		if err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		if cfg.Endpoint != "zt-custom.example.com:4500" {
+			t.Fatalf("Endpoint = %q, want zt-custom.example.com:4500", cfg.Endpoint)
+		}
+	})
+
+	t.Run("defaults to Zero Trust ingress when peer endpoint is empty", func(t *testing.T) {
+		r := sampleResp()
+		r.Config.Peers[0].Endpoint = warp.EndpointInfo{}
+		cfg, err := Extract(r, testPrivKey)
+		if err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		if cfg.Endpoint != "162.159.193.1:2408" {
+			t.Fatalf("Endpoint = %q, want 162.159.193.1:2408", cfg.Endpoint)
+		}
+	})
 }
 
 func TestExtractRejectsConfigInjectionAndMalformedFields(t *testing.T) {
 	t.Run("newline in device name", func(t *testing.T) {
 		r := sampleResp()
 		r.Name = "host\nPostUp = id"
-		if _, err := Extract(r, testPrivKey, RenderOptions{IncludeReserved: true}); err == nil {
+		if _, err := Extract(r, testPrivKey); err == nil {
 			t.Fatal("expected error for newline in device name")
 		}
 	})
@@ -114,24 +250,15 @@ func TestExtractRejectsConfigInjectionAndMalformedFields(t *testing.T) {
 	t.Run("newline in organization", func(t *testing.T) {
 		r := sampleResp()
 		r.Account.Organization = "acme\r\n[Peer]"
-		if _, err := Extract(r, testPrivKey, RenderOptions{IncludeReserved: true}); err == nil {
+		if _, err := Extract(r, testPrivKey); err == nil {
 			t.Fatal("expected error for CRLF in organization")
-		}
-	})
-
-	t.Run("newline in DNS option", func(t *testing.T) {
-		if _, err := Extract(sampleResp(), testPrivKey, RenderOptions{
-			DNS:             "1.1.1.1\nPostUp = id",
-			IncludeReserved: true,
-		}); err == nil {
-			t.Fatal("expected error for newline in DNS")
 		}
 	})
 
 	t.Run("invalid IPv4 address from API", func(t *testing.T) {
 		r := sampleResp()
 		r.Config.Interface.Addresses.V4 = "172.16.0.2\nPostUp = evil"
-		if _, err := Extract(r, testPrivKey, RenderOptions{IncludeReserved: true}); err == nil {
+		if _, err := Extract(r, testPrivKey); err == nil {
 			t.Fatal("expected error for invalid IPv4 address")
 		}
 	})
@@ -139,7 +266,7 @@ func TestExtractRejectsConfigInjectionAndMalformedFields(t *testing.T) {
 	t.Run("IPv6 interface address with zone newline injection", func(t *testing.T) {
 		r := sampleResp()
 		r.Config.Interface.Addresses.V6 = "fe80::1%eth0\nPostUp = id"
-		if _, err := Extract(r, testPrivKey, RenderOptions{IncludeReserved: true}); err == nil {
+		if _, err := Extract(r, testPrivKey); err == nil {
 			t.Fatal("expected error for IPv6 address with newline in zone")
 		}
 	})
@@ -147,33 +274,56 @@ func TestExtractRejectsConfigInjectionAndMalformedFields(t *testing.T) {
 	t.Run("IPv6 interface address with plain zone identifier", func(t *testing.T) {
 		r := sampleResp()
 		r.Config.Interface.Addresses.V6 = "fe80::1%eth0"
-		if _, err := Extract(r, testPrivKey, RenderOptions{IncludeReserved: true}); err == nil {
+		if _, err := Extract(r, testPrivKey); err == nil {
 			t.Fatal("expected error for IPv6 interface address with zone identifier")
 		}
 	})
 
-	t.Run("DNS and Endpoint reject IPv6 zone identifier", func(t *testing.T) {
-		if err := ValidateRenderOptions(RenderOptions{DNS: "fe80::1%eth0"}); err == nil {
-			t.Fatal("expected error for DNS IPv6 zone identifier")
+	t.Run("API endpoint with IPv6 zone identifier", func(t *testing.T) {
+		r := sampleResp()
+		r.Config.Peers[0].Endpoint = warp.EndpointInfo{V6: "[fe80::1%eth0]:2408"}
+		if _, err := Extract(r, testPrivKey); err == nil {
+			t.Fatal("expected error for endpoint IPv6 zone identifier")
 		}
-		if err := ValidateRenderOptions(RenderOptions{Endpoint: "[fe80::1%eth0]:2408"}); err == nil {
-			t.Fatal("expected error for Endpoint IPv6 zone identifier")
+	})
+
+	t.Run("API secondary IPv6 endpoint with injection or zone identifier is rejected", func(t *testing.T) {
+		r1 := sampleResp()
+		r1.Config.Peers[0].Endpoint.V6 = "[2606:4700:100::1]:2408\nPostUp = evil"
+		if _, err := Extract(r1, testPrivKey); err == nil {
+			t.Fatal("expected error for newline injection in secondary IPv6 endpoint")
+		}
+		r2 := sampleResp()
+		r2.Config.Peers[0].Endpoint.V6 = "[fe80::1%eth0]:2408"
+		if _, err := Extract(r2, testPrivKey); err == nil {
+			t.Fatal("expected error for IPv6 zone identifier in secondary IPv6 endpoint")
+		}
+	})
+
+	t.Run("all-zero private key or peer public key is rejected", func(t *testing.T) {
+		const zeroKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+		if _, err := Extract(sampleResp(), zeroKey); err == nil {
+			t.Fatal("expected error for all-zero private key")
+		}
+		r := sampleResp()
+		r.Config.Peers[0].PublicKey = zeroKey
+		if _, err := Extract(r, testPrivKey); err == nil {
+			t.Fatal("expected error for all-zero peer public key")
 		}
 	})
 
 	t.Run("invalid peer public key from API", func(t *testing.T) {
 		r := sampleResp()
 		r.Config.Peers[0].PublicKey = "not-a-32-byte-key"
-		if _, err := Extract(r, testPrivKey, RenderOptions{IncludeReserved: true}); err == nil {
+		if _, err := Extract(r, testPrivKey); err == nil {
 			t.Fatal("expected error for invalid peer public key")
 		}
 	})
 
-	t.Run("invalid endpoint", func(t *testing.T) {
-		if _, err := Extract(sampleResp(), testPrivKey, RenderOptions{
-			Endpoint:        "bad host:2408",
-			IncludeReserved: true,
-		}); err == nil {
+	t.Run("invalid endpoint from API", func(t *testing.T) {
+		r := sampleResp()
+		r.Config.Peers[0].Endpoint = warp.EndpointInfo{Host: "bad host:2408"}
+		if _, err := Extract(r, testPrivKey); err == nil {
 			t.Fatal("expected error for invalid endpoint")
 		}
 	})
@@ -189,68 +339,10 @@ func TestExtractRejectsMissingOrWrongLengthReserved(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := sampleResp()
 			r.Config.ClientID = cid
-			if _, err := Extract(r, testPrivKey, RenderOptions{IncludeReserved: true}); err == nil {
+			if _, err := Extract(r, testPrivKey); err == nil {
 				t.Fatalf("expected error for client_id %q (%s)", cid, name)
 			}
 		})
-	}
-}
-
-func TestIPv4OnlyRejectsExplicitIPv6Options(t *testing.T) {
-	if err := ValidateRenderOptions(RenderOptions{
-		IPv4Only: true,
-		DNS:      "162.159.36.1, 2606:4700:4700::1111",
-	}); err == nil {
-		t.Fatal("expected --ipv4-only with IPv6 DNS to fail")
-	}
-	if err := ValidateRenderOptions(RenderOptions{
-		IPv4Only:   true,
-		AllowedIPs: "0.0.0.0/0, ::/0",
-	}); err == nil {
-		t.Fatal("expected --ipv4-only with IPv6 AllowedIPs to fail")
-	}
-	if err := ValidateRenderOptions(RenderOptions{
-		IPv4Only: true,
-		Endpoint: "[2606:4700::1]:2408",
-	}); err == nil {
-		t.Fatal("expected --ipv4-only with IPv6 Endpoint to fail")
-	}
-	if err := ValidateRenderOptions(RenderOptions{
-		IPv4Only:   true,
-		DNS:        "1.1.1.1",
-		AllowedIPs: "10.0.0.0/8",
-		Endpoint:   "162.159.192.1:2408",
-	}); err != nil {
-		t.Fatalf("valid IPv4-only options failed: %v", err)
-	}
-
-	// IPv4-mapped IPv6 addresses and >=/96 prefixes must normalize to plain IPv4 under --ipv4-only.
-	cfg, err := Extract(sampleResp(), testPrivKey, RenderOptions{
-		IPv4Only:        true,
-		DNS:             "::ffff:1.1.1.1",
-		AllowedIPs:      "::ffff:10.0.0.0/104",
-		Endpoint:        "[::ffff:162.159.192.1]:2408",
-		IncludeReserved: true,
-	})
-	if err != nil {
-		t.Fatalf("expected unmappable-to-v4 IPv4-mapped options to normalize cleanly: %v", err)
-	}
-	if cfg.DNS != "1.1.1.1" {
-		t.Errorf("normalized DNS = %q, want 1.1.1.1", cfg.DNS)
-	}
-	if cfg.AllowedIPs != "10.0.0.0/8" {
-		t.Errorf("normalized AllowedIPs = %q, want 10.0.0.0/8", cfg.AllowedIPs)
-	}
-	if cfg.Endpoint != "162.159.192.1:2408" {
-		t.Errorf("normalized Endpoint = %q, want 162.159.192.1:2408", cfg.Endpoint)
-	}
-
-	// Non-equivalent IPv4-mapped IPv6 prefix (< /96) must be rejected under --ipv4-only.
-	if err := ValidateRenderOptions(RenderOptions{
-		IPv4Only:   true,
-		AllowedIPs: "::ffff:0:0/64",
-	}); err == nil {
-		t.Fatal("expected non-equivalent ::ffff:0:0/64 prefix to be rejected under --ipv4-only")
 	}
 }
 
@@ -350,5 +442,115 @@ func TestSafeFilename(t *testing.T) {
 	}
 	if got := SafeFilename("", "abc-123"); got != "abc-123.conf" {
 		t.Errorf("SafeFilename fallback = %q, want abc-123.conf", got)
+	}
+	// Length bound
+	longHost := strings.Repeat("a", 300)
+	gotLong := SafeFilename(longHost, "")
+	if len(gotLong) > maxSafeFilenameBaseLen+len(".conf") {
+		t.Errorf("SafeFilename did not bound length: len=%d (%q)", len(gotLong), gotLong)
+	}
+	// Windows reserved device names
+	for _, reserved := range []string{"CON", "con", "PRN", "aux", "NUL", "COM1", "com9", "LPT1", "lpt9", "CON.local"} {
+		got := SafeFilename(reserved, "")
+		if !strings.HasPrefix(got, "warp-") || !strings.HasSuffix(got, ".conf") {
+			t.Errorf("SafeFilename(%q) = %q, expected warp- prefix to avoid Windows reserved name", reserved, got)
+		}
+	}
+}
+
+func TestExtractMixedFormatAddressesAndIncompleteFirstPeer(t *testing.T) {
+	t.Run("mixed format addresses preserve legacy IPv6 when new format only has IPv4", func(t *testing.T) {
+		r := sampleResp()
+		r.Config.Interface.Addresses.V6 = ""
+		r.Addresses = []warp.InterfaceAddress{{V6: "2606:4700:cf1:1000::9"}}
+		cfg, err := Extract(r, testPrivKey)
+		if err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		if cfg.AddressV4 != "172.16.0.2" || cfg.AddressV6 != "2606:4700:cf1:1000::9" {
+			t.Fatalf("mixed addresses = (%q, %q), want (172.16.0.2, 2606:4700:cf1:1000::9)", cfg.AddressV4, cfg.AddressV6)
+		}
+		if cfg.DNS != DefaultDNSDual || cfg.AllowedIPs != DefaultAllowedAll {
+			t.Fatalf("expected dual-stack DNS and AllowedIPs, got DNS=%q AllowedIPs=%q", cfg.DNS, cfg.AllowedIPs)
+		}
+	})
+
+	t.Run("skips incomplete first peer in favor of complete second peer", func(t *testing.T) {
+		const secondPub = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+		r := sampleResp()
+		r.Config.Peers = []warp.PeerInfo{
+			{
+				PublicKey: "", // incomplete: missing public key
+				Endpoint:  warp.EndpointInfo{V4: "162.159.193.99:2408"},
+			},
+			{
+				PublicKey: secondPub,
+				Endpoint:  warp.EndpointInfo{V4: "162.159.193.7:0", Ports: []int{500}},
+			},
+		}
+		cfg, err := Extract(r, testPrivKey)
+		if err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		if cfg.PeerPublicKey != secondPub || cfg.Endpoint != "162.159.193.7:500" {
+			t.Fatalf("got peer (%q, %q), want (%q, 162.159.193.7:500)", cfg.PeerPublicKey, cfg.Endpoint, secondPub)
+		}
+	})
+
+	t.Run("skips peer with non-empty invalid public key or invalid endpoint in favor of valid second peer", func(t *testing.T) {
+		const secondPub = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC="
+		r := sampleResp()
+		r.Config.Peers = []warp.PeerInfo{
+			{
+				PublicKey: "not-valid-base64-pubkey!!!",
+				Endpoint:  warp.EndpointInfo{V4: "162.159.193.99:2408"},
+			},
+			{
+				PublicKey: warp.DefaultPeerPublicKey,
+				Endpoint:  warp.EndpointInfo{Host: "bad host:2408"},
+			},
+			{
+				PublicKey: secondPub,
+				Endpoint:  warp.EndpointInfo{V4: "162.159.193.8:0", V6: "[2606:4700:100::a29f:c108]:0", Ports: []int{4500}},
+			},
+		}
+		cfg, err := Extract(r, testPrivKey)
+		if err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		if cfg.PeerPublicKey != secondPub || cfg.Endpoint != "162.159.193.8:4500" || cfg.EndpointV6 != "[2606:4700:100::a29f:c108]:4500" {
+			t.Fatalf("got peer (%q, %q, %q), want (%q, 162.159.193.8:4500, [2606:4700:100::a29f:c108]:4500)",
+				cfg.PeerPublicKey, cfg.Endpoint, cfg.EndpointV6, secondPub)
+		}
+	})
+
+	t.Run("does not pair default public key with partial peer custom endpoint", func(t *testing.T) {
+		r := sampleResp()
+		r.Config.Peers = []warp.PeerInfo{{
+			PublicKey: "",
+			Endpoint:  warp.EndpointInfo{Host: "custom.example.com:2408"},
+		}}
+		cfg, err := Extract(r, testPrivKey)
+		if err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		if cfg.PeerPublicKey != warp.DefaultPeerPublicKey || cfg.Endpoint != warp.DefaultEndpoint {
+			t.Fatalf("got (%q, %q), want cohesive default pair (%q, %q)", cfg.PeerPublicKey, cfg.Endpoint, warp.DefaultPeerPublicKey, warp.DefaultEndpoint)
+		}
+	})
+}
+
+func TestWriteFileNewLeavesNoTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fresh.conf")
+	if err := WriteFile(path, "wg-config", false); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "fresh.conf" {
+		t.Fatalf("expected only fresh.conf in dir, got %d entries", len(entries))
 	}
 }

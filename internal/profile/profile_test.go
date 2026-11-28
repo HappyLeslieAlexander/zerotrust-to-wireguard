@@ -69,6 +69,20 @@ func TestResolvePresets(t *testing.T) {
 			wantDevType: "iOS",
 		},
 		{
+			name:        "real Safari iPhone UA with like Mac OS X infers iOS not macOS",
+			ua:          "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+			wantUA:      "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+			wantCFVer:   "i-" + LatestIOSVersion,
+			wantDevType: "iOS",
+		},
+		{
+			name:        "real Safari iPad UA with like Mac OS X infers iOS not macOS",
+			ua:          "Mozilla/5.0 (iPad; CPU OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+			wantUA:      "Mozilla/5.0 (iPad; CPU OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+			wantCFVer:   "i-" + LatestIOSVersion,
+			wantDevType: "iOS",
+		},
+		{
 			name:        "custom Windows UA preserves verbatim UA and infers Windows version",
 			ua:          "MyCorpClient/1.0 (Windows NT 10.0; Win64)",
 			wantUA:      "MyCorpClient/1.0 (Windows NT 10.0; Win64)",

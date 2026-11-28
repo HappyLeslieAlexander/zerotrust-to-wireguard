@@ -26,7 +26,8 @@ const (
 	// BrowserUA is used for the HTML-based Cloudflare Access web login flow.
 	BrowserUA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-	maxRedirects = 10
+	maxRedirects     = 10
+	maxResponseBytes = 4 << 20
 )
 
 var (
@@ -106,18 +107,27 @@ func ValidateEnrollmentJWT(token, expectedOrg string, now time.Time) (TokenClaim
 		return claims, fmt.Errorf("JWT is not a WARP enrollment token (type=%q, warp=%v)", claims.Type, claims.Warp)
 	}
 
-	issURL, err := url.Parse(strings.TrimSpace(claims.Issuer))
-	if err != nil || !strings.EqualFold(issURL.Scheme, "https") || issURL.User != nil || issURL.Port() != "" {
-		return claims, fmt.Errorf("unexpected JWT issuer %q (expected https://<org>.cloudflareaccess.com)", claims.Issuer)
+	issRaw := strings.TrimSpace(claims.Issuer)
+	for _, r := range issRaw {
+		if r < 0x20 || r == 0x7f {
+			return claims, errors.New("unexpected JWT issuer: contains control characters")
+		}
+	}
+	issURL, err := url.Parse(issRaw)
+	if err != nil || !strings.EqualFold(issURL.Scheme, "https") || issURL.User != nil || issURL.Port() != "" ||
+		issURL.Path != "" || issURL.RawPath != "" || issURL.RawQuery != "" || issURL.Fragment != "" {
+		return claims, errors.New("unexpected JWT issuer: expected pure origin https://<org>.cloudflareaccess.com")
 	}
 	issHost := strings.ToLower(issURL.Hostname())
 	if !strings.HasSuffix(issHost, ".cloudflareaccess.com") {
-		return claims, fmt.Errorf("unexpected JWT issuer %q (expected *.cloudflareaccess.com)", claims.Issuer)
+		return claims, fmt.Errorf("unexpected JWT issuer host %q (expected *.cloudflareaccess.com)", issHost)
 	}
 	issLabel := strings.TrimSuffix(issHost, ".cloudflareaccess.com")
 	if !dnsLabelRe.MatchString(issLabel) {
-		return claims, fmt.Errorf("unexpected JWT issuer organization %q", claims.Issuer)
+		return claims, fmt.Errorf("unexpected JWT issuer organization host %q", issHost)
 	}
+	// Canonicalize issuer to validated pure HTTPS origin.
+	claims.Issuer = "https://" + issHost
 
 	if strings.TrimSpace(expectedOrg) != "" {
 		normOrg, err := ValidateOrgName(expectedOrg)
@@ -141,6 +151,7 @@ func ValidateEnrollmentJWT(token, expectedOrg string, now time.Time) (TokenClaim
 // Cloudflare Zero Trust organization. Accepts either "myteam", "myteam.cloudflareaccess.com",
 // or "https://myteam.cloudflareaccess.com[/warp]". Rejects plain http://, ports, userinfo,
 // fragments, multi-level hosts, and invalid DNS label characters.
+// Error messages intentionally omit the raw input so accidental credentials or query tokens cannot leak.
 func ValidateOrgName(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -148,7 +159,7 @@ func ValidateOrgName(raw string) (string, error) {
 	}
 	for _, r := range s {
 		if r < 0x20 || r == 0x7f || r == ' ' || r == '\t' {
-			return "", fmt.Errorf("organization name %q contains invalid whitespace or control characters", raw)
+			return "", errors.New("organization name contains invalid whitespace or control characters")
 		}
 	}
 
@@ -156,25 +167,25 @@ func ValidateOrgName(raw string) (string, error) {
 	if strings.Contains(s, "://") {
 		u, err := url.Parse(s)
 		if err != nil {
-			return "", fmt.Errorf("invalid organization URL %q: %w", raw, err)
+			return "", errors.New("invalid organization URL: malformed syntax")
 		}
 		if !strings.EqualFold(u.Scheme, "https") {
-			return "", fmt.Errorf("organization URL %q must use https://", raw)
+			return "", errors.New("organization URL must use https://")
 		}
 		if u.User != nil || u.Port() != "" || u.RawQuery != "" || u.Fragment != "" {
-			return "", fmt.Errorf("organization URL %q must not contain credentials, port, query, or fragment", raw)
+			return "", errors.New("organization URL must not contain credentials, port, query, or fragment")
 		}
 		if u.Path != "" && u.Path != "/" && u.Path != "/warp" {
-			return "", fmt.Errorf("unexpected path %q in organization URL %q", u.Path, raw)
+			return "", errors.New("organization URL has unexpected path (only /, /warp, or empty path is allowed)")
 		}
 		host = strings.ToLower(u.Hostname())
 		if !strings.HasSuffix(host, ".cloudflareaccess.com") {
-			return "", fmt.Errorf("organization URL %q must end with .cloudflareaccess.com", raw)
+			return "", errors.New("organization URL host must end with .cloudflareaccess.com")
 		}
 		host = strings.TrimSuffix(host, ".cloudflareaccess.com")
 	} else {
 		if strings.ContainsAny(s, "/?#@:") {
-			return "", fmt.Errorf("invalid organization name %q: must be a single DNS label or https://<org>.cloudflareaccess.com", raw)
+			return "", errors.New("invalid organization name: must be a single DNS label or https://<org>.cloudflareaccess.com")
 		}
 		lower := strings.ToLower(s)
 		if strings.HasSuffix(lower, ".cloudflareaccess.com") {
@@ -185,7 +196,7 @@ func ValidateOrgName(raw string) (string, error) {
 	}
 
 	if !dnsLabelRe.MatchString(host) {
-		return "", fmt.Errorf("invalid organization name %q: must be a single valid DNS label (letters, digits, hyphens; 1-63 chars)", raw)
+		return "", errors.New("invalid organization name: must be a single valid DNS label (letters, digits, hyphens; 1-63 chars)")
 	}
 	return host, nil
 }
@@ -220,8 +231,11 @@ type OTPSession struct {
 	AllowInsecureHTTP bool
 
 	emailAction string
+	emailField  string
+	emailFields map[string]string
 	kid         string
 	codeAction  string
+	codeField   string
 	codeFields  map[string]string
 }
 
@@ -259,11 +273,11 @@ func NewOTPSession(org string, baseTransport http.RoundTripper) (*OTPSession, er
 func (s *OTPSession) allowedBaseURL() (*url.URL, error) {
 	base, err := url.Parse(strings.TrimSpace(s.BaseURL))
 	if err != nil || base.Host == "" {
-		return nil, fmt.Errorf("invalid session base URL %q", s.BaseURL)
+		return nil, errors.New("invalid session base URL")
 	}
 	scheme := strings.ToLower(base.Scheme)
 	if scheme != "https" && !(s.AllowInsecureHTTP && scheme == "http") {
-		return nil, fmt.Errorf("session base URL %q must use https://", s.BaseURL)
+		return nil, errors.New("session base URL must use https://")
 	}
 	return base, nil
 }
@@ -309,7 +323,7 @@ func (s *OTPSession) Start(ctx context.Context) (string, error) {
 		s.kid = parsed.Query().Get("kid")
 	}
 
-	action, ok := extractFirstFormAction(body)
+	action, emailField, emailFields, ok := parseEmailForm(body)
 	if !ok {
 		return "", errors.New("failed to parse login form action from Cloudflare Access page")
 	}
@@ -318,6 +332,8 @@ func (s *OTPSession) Start(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("invalid login form action: %w", err)
 	}
 	s.emailAction = resolved
+	s.emailField = emailField
+	s.emailFields = emailFields
 	return finalURL, nil
 }
 
@@ -328,11 +344,26 @@ func (s *OTPSession) SubmitEmail(ctx context.Context, email string) error {
 		return errors.New("OTPSession.Start must be called before SubmitEmail")
 	}
 	form := url.Values{}
-	form.Set("client_id", s.kid)
-	form.Set("connector_id", OTPConnectorID)
-	form.Set("connector_type", "OTP")
-	form.Set("redirect_url", "/warp")
-	form.Set("email", strings.TrimSpace(email))
+	for k, v := range s.emailFields {
+		form.Set(k, v)
+	}
+	if s.kid != "" || form.Get("client_id") == "" {
+		form.Set("client_id", s.kid)
+	}
+	if form.Get("connector_id") == "" {
+		form.Set("connector_id", OTPConnectorID)
+	}
+	if form.Get("connector_type") == "" {
+		form.Set("connector_type", "OTP")
+	}
+	if form.Get("redirect_url") == "" {
+		form.Set("redirect_url", "/warp")
+	}
+	emailField := s.emailField
+	if emailField == "" {
+		emailField = "email"
+	}
+	form.Set(emailField, strings.TrimSpace(email))
 
 	finalURL, body, status, err := s.doRequest(ctx, http.MethodPost, s.emailAction, form)
 	if err != nil {
@@ -348,7 +379,7 @@ func (s *OTPSession) SubmitEmail(ctx context.Context, email string) error {
 		return errors.New("Cloudflare returned a rate-limit or error page while sending the OTP code")
 	}
 
-	action, fields, ok := parseCodeForm(body)
+	action, codeField, fields, ok := parseCodeForm(body)
 	if !ok {
 		return errors.New("OTP request succeeded, but the verification code form could not be parsed (ensure One-time PIN is enabled)")
 	}
@@ -357,6 +388,7 @@ func (s *OTPSession) SubmitEmail(ctx context.Context, email string) error {
 		return fmt.Errorf("invalid verification callback URL: %w", err)
 	}
 	s.codeAction = resolved
+	s.codeField = codeField
 	s.codeFields = fields
 	return nil
 }
@@ -370,7 +402,11 @@ func (s *OTPSession) SubmitCode(ctx context.Context, code string) (string, Token
 	for k, v := range s.codeFields {
 		form.Set(k, v)
 	}
-	form.Set("code", strings.TrimSpace(code))
+	codeField := s.codeField
+	if codeField == "" {
+		codeField = "code"
+	}
+	form.Set(codeField, strings.TrimSpace(code))
 
 	finalURL, body, status, err := s.doRequest(ctx, http.MethodPost, s.codeAction, form)
 	if err != nil {
@@ -384,7 +420,11 @@ func (s *OTPSession) SubmitCode(ctx context.Context, code string) (string, Token
 	if len(head) > 3000 {
 		head = head[:3000]
 	}
-	if strings.Contains(finalURL, "/cdn-cgi/access/login") || strings.Contains(head, "<title>Sign in") {
+	isLoginPath := false
+	if parsedFinal, err := url.Parse(finalURL); err == nil {
+		isLoginPath = strings.HasPrefix(parsedFinal.Path, "/cdn-cgi/access/login")
+	}
+	if isLoginPath || strings.Contains(head, "<title>Sign in") {
 		return "", TokenClaims{}, errors.New("verification failed (code may be wrong, expired, or already used)")
 	}
 
@@ -597,10 +637,13 @@ func (s *OTPSession) doRequest(ctx context.Context, method, targetURL string, fo
 			continue
 		}
 
-		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 		_ = resp.Body.Close()
 		if readErr != nil {
 			return "", "", resp.StatusCode, fmt.Errorf("read response from %s: %s", sanitizeOrigin(curURL), classifyTransportError(readErr))
+		}
+		if len(raw) > maxResponseBytes {
+			return "", "", resp.StatusCode, fmt.Errorf("response from %s exceeded maximum allowed size (%d bytes)", sanitizeOrigin(curURL), maxResponseBytes)
 		}
 		return curURL.String(), string(raw), resp.StatusCode, nil
 	}
@@ -622,46 +665,79 @@ func extractAttrs(tag string) map[string]string {
 	return attrs
 }
 
-func extractFirstFormAction(body string) (string, bool) {
-	for _, tag := range formTagRe.FindAllString(body, -1) {
-		attrs := extractAttrs(tag)
-		if act := strings.TrimSpace(attrs["action"]); act != "" {
-			return act, true
+// parseEmailForm locates the OTP email login form by its email input field rather than
+// blindly taking the first <form> on the page. When a page contains only a bare form
+// without inputs, it falls back to the first form with a non-empty action.
+func parseEmailForm(body string) (string, string, map[string]string, bool) {
+	blocks := formBlockRe.FindAllString(body, -1)
+	for _, block := range blocks {
+		openTag := formTagRe.FindString(block)
+		action := strings.TrimSpace(extractAttrs(openTag)["action"])
+		if action == "" {
+			continue
+		}
+		emailField := ""
+		fields := make(map[string]string)
+		for _, inp := range inputTagRe.FindAllString(block, -1) {
+			attrs := extractAttrs(inp)
+			name := strings.TrimSpace(attrs["name"])
+			id := strings.ToLower(strings.TrimSpace(attrs["id"]))
+			typ := strings.ToLower(strings.TrimSpace(attrs["type"]))
+			if name != "" && (strings.EqualFold(name, "email") || typ == "email" || id == "email") {
+				emailField = name
+				continue
+			}
+			if name != "" && typ == "hidden" {
+				fields[name] = attrs["value"]
+			}
+		}
+		if emailField != "" {
+			return action, emailField, fields, true
 		}
 	}
-	return "", false
+	// Fallback for minimal pages where a single form has no explicit email <input>.
+	if len(blocks) == 1 {
+		openTag := formTagRe.FindString(blocks[0])
+		if act := strings.TrimSpace(extractAttrs(openTag)["action"]); act != "" {
+			return act, "email", nil, true
+		}
+	}
+	return "", "", nil, false
 }
 
 func hasCodeForm(body string) bool {
-	_, _, ok := parseCodeForm(body)
+	_, _, _, ok := parseCodeForm(body)
 	return ok
 }
 
-func parseCodeForm(body string) (string, map[string]string, bool) {
+// parseCodeForm locates the OTP verification code form by finding a submittable code input
+// (requiring a non-empty name attribute) and returns its action, actual code input name, and hidden/default fields.
+func parseCodeForm(body string) (string, string, map[string]string, bool) {
 	for _, block := range formBlockRe.FindAllString(body, -1) {
 		inputs := inputTagRe.FindAllString(block, -1)
-		isCodeForm := false
+		codeField := ""
 		fields := make(map[string]string)
 		for _, inp := range inputs {
 			attrs := extractAttrs(inp)
-			name := attrs["name"]
-			id := attrs["id"]
-			if name == "code" || id == "code" {
-				isCodeForm = true
+			name := strings.TrimSpace(attrs["name"])
+			id := strings.ToLower(strings.TrimSpace(attrs["id"]))
+			ac := strings.ToLower(strings.TrimSpace(attrs["autocomplete"]))
+			if name != "" && (strings.EqualFold(name, "code") || id == "code" || ac == "one-time-code") {
+				codeField = name
 				continue
 			}
 			if name != "" {
 				fields[name] = attrs["value"]
 			}
 		}
-		if !isCodeForm {
+		if codeField == "" {
 			continue
 		}
 		openTag := formTagRe.FindString(block)
 		action := strings.TrimSpace(extractAttrs(openTag)["action"])
 		if action != "" {
-			return action, fields, true
+			return action, codeField, fields, true
 		}
 	}
-	return "", nil, false
+	return "", "", nil, false
 }
